@@ -1,0 +1,463 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Apex Sales — Setup</title>
+<link rel="stylesheet" href="shared.css" />
+<style>
+  /* Full-tab wizard layout */
+  body {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    background: var(--color-bg);
+    padding: 48px 16px 64px;
+  }
+
+  .wizard {
+    width: 100%;
+    max-width: 560px;
+    display: flex;
+    flex-direction: column;
+    gap: 32px;
+  }
+
+  /* Brand header */
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .brand img {
+    width: 48px;
+    height: 48px;
+    object-fit: contain;
+    flex-shrink: 0;
+    border-radius: 12px;
+  }
+  .brand h1 {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--color-ink);
+  }
+  .brand .tagline {
+    font-size: 13px;
+    color: var(--color-ink-dim);
+    margin-top: 2px;
+  }
+
+  /* Step progress */
+  .steps {
+    display: flex;
+    align-items: center;
+    gap: 0;
+  }
+  .step-dot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--color-ink-faint);
+  }
+  .step-dot .dot {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 700;
+    background: var(--color-surface-2);
+    border: 2px solid var(--color-border-bright);
+    color: var(--color-ink-faint);
+    transition: background var(--motion), border-color var(--motion), color var(--motion);
+    flex-shrink: 0;
+  }
+  .step-dot.active .dot {
+    background: var(--color-accent);
+    border-color: transparent;
+    color: var(--color-ink);
+  }
+  .step-dot.done .dot {
+    background: var(--color-live);
+    border-color: transparent;
+    color: #fff;
+  }
+  .step-dot.done .dot::after { content: "✓"; }
+  .step-dot.done .step-label,
+  .step-dot.active .step-label { color: var(--color-ink); }
+  .step-label { display: none; }
+  @media (min-width: 480px) { .step-label { display: block; } }
+  .step-line {
+    flex: 1;
+    height: 2px;
+    background: var(--color-border-bright);
+    margin: 0 6px;
+    border-radius: 2px;
+    transition: background var(--motion);
+  }
+  .step-line.done { background: var(--color-live); }
+
+  /* Cards */
+  .step-card {
+    display: none;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .step-card.active { display: flex; }
+
+  .step-card h2 {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+  .step-card .sub {
+    font-size: 14px;
+    color: var(--color-ink-dim);
+    line-height: 1.6;
+    margin-top: -12px;
+  }
+
+  /* Field groups */
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .field label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-ink);
+  }
+  .field .hint {
+    font-size: 12px;
+    color: var(--color-ink-faint);
+  }
+  .input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .input-wrap .input { padding-right: 40px; }
+  .toggle-vis {
+    position: absolute;
+    right: 8px;
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: var(--color-ink-faint);
+    padding: 4px;
+    display: flex;
+    align-items: center;
+    line-height: 0;
+  }
+  .toggle-vis:hover { color: var(--color-ink); }
+
+  /* Test connection result */
+  .test-result {
+    display: none;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 10px 14px;
+    border-radius: var(--radius-input);
+    border: 1px solid transparent;
+  }
+  .test-result.ok { color: var(--color-live); background: rgba(52, 179, 87, 0.1); border-color: rgba(52, 179, 87, 0.2); }
+  .test-result.err { color: var(--color-danger); background: rgba(214, 69, 63, 0.1); border-color: rgba(214, 69, 63, 0.2); }
+  .test-result.show { display: block; }
+
+  /* Button row */
+  .btn-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .btn-row .btn { min-width: 100px; }
+  .btn-row .right { display: flex; gap: 10px; margin-left: auto; }
+
+  /* Pin step */
+  .pin-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .pin-step {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 14px;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-card);
+  }
+  .pin-step .num {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--color-accent);
+    color: var(--color-ink);
+    font-size: 12px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .pin-step .text { font-size: 14px; line-height: 1.5; color: var(--color-ink); }
+  .pin-step .text strong { font-weight: 650; }
+  kbd {
+    display: inline-block;
+    padding: 2px 7px;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 650;
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-border-bright);
+    border-radius: 5px;
+    color: var(--color-ink);
+  }
+
+  /* Advanced collapsible */
+  .advanced-toggle {
+    cursor: pointer;
+    background: none;
+    border: none;
+    padding: 0;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-ink-dim);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .advanced-toggle:hover { color: var(--color-ink); }
+  .advanced-toggle svg { transition: transform var(--motion); }
+  .advanced-toggle.open svg { transform: rotate(90deg); }
+
+  .advanced-body {
+    display: none;
+    flex-direction: column;
+    gap: 18px;
+    padding: 20px;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-card);
+    margin-top: 4px;
+  }
+  .advanced-body.open { display: flex; }
+
+  /* Toggle switch */
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .toggle-row .toggle-label {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .toggle-row .toggle-label strong { font-size: 14px; font-weight: 650; }
+  .toggle-row .toggle-label span { font-size: 12px; color: var(--color-ink-faint); }
+
+  /* Native checkbox styled as toggle */
+  .switch {
+    position: relative;
+    width: 40px;
+    height: 23px;
+    flex-shrink: 0;
+  }
+  .switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+    position: absolute;
+  }
+  .switch .track {
+    position: absolute;
+    inset: 0;
+    background: var(--color-surface-3);
+    border-radius: 999px;
+    border: 1px solid var(--color-border-bright);
+    transition: background var(--motion), border-color var(--motion);
+    cursor: pointer;
+  }
+  .switch .track::after {
+    content: "";
+    position: absolute;
+    left: 3px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: var(--color-ink-faint);
+    transition: left var(--motion), background var(--motion);
+  }
+  .switch input:checked + .track {
+    background: var(--color-live);
+    border-color: transparent;
+  }
+  .switch input:checked + .track::after {
+    left: calc(100% - 18px);
+    background: #fff;
+  }
+  .switch input:focus-visible + .track {
+    outline: 2px solid var(--color-info);
+    outline-offset: 2px;
+  }
+</style>
+</head>
+<body>
+<div class="wizard">
+
+  <!-- Brand -->
+  <div class="brand">
+    <img src="logo.png" alt="Apex Sales logo" />
+    <div>
+      <h1>Apex Sales</h1>
+      <div class="tagline">Your AI-powered sales side-panel</div>
+    </div>
+  </div>
+
+  <!-- Step progress -->
+  <nav class="steps" aria-label="Setup progress">
+    <div class="step-dot active" id="dot-0">
+      <div class="dot">1</div>
+      <span class="step-label">Welcome</span>
+    </div>
+    <div class="step-line" id="line-0"></div>
+    <div class="step-dot" id="dot-1">
+      <div class="dot">2</div>
+      <span class="step-label">Connect</span>
+    </div>
+    <div class="step-line" id="line-1"></div>
+    <div class="step-dot" id="dot-2">
+      <div class="dot">3</div>
+      <span class="step-label">Pin it</span>
+    </div>
+  </nav>
+
+  <!-- Step 0: Welcome -->
+  <div class="step-card card active" id="step-0" role="region" aria-label="Welcome">
+    <h2>Meet your Apex Sales side-panel</h2>
+    <p class="sub">
+      Apex Sales harvests leads and signals from the pages you already browse — LinkedIn, Facebook, and more —
+      and sends them straight to your SalesOS workspace for scoring, follow-up, and outreach.
+    </p>
+    <ul style="margin:0; padding-left:20px; color:var(--color-ink-dim); line-height:1.8; font-size:14px;">
+      <li>Browse any supported platform normally</li>
+      <li>Click the side-panel icon to harvest the current page</li>
+      <li>Leads appear in SalesOS instantly, scored and ready</li>
+    </ul>
+    <div class="btn-row">
+      <div></div>
+      <div class="right">
+        <button class="btn btn-accent" id="welcome-next" type="button">Get started</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Step 1: Connect -->
+  <div class="step-card card" id="step-1" role="region" aria-label="Connect to SalesOS">
+    <h2>Connect to SalesOS</h2>
+    <p class="sub">Enter your workspace URL and ingest key so the extension knows where to send harvested leads.</p>
+
+    <div class="field">
+      <label for="salesUrl">SalesOS URL</label>
+      <input class="input" id="salesUrl" type="url" placeholder="https://your-workspace.salesos.app" autocomplete="off" />
+      <span class="hint">Your SalesOS workspace address — no trailing slash needed.</span>
+    </div>
+
+    <div class="field">
+      <label for="ingestKey">Ingest key</label>
+      <div class="input-wrap">
+        <input class="input" id="ingestKey" type="password" placeholder="sk-…" autocomplete="off" />
+        <button class="toggle-vis" id="toggleVis" type="button" aria-label="Show / hide ingest key" tabindex="-1">
+          <svg id="eyeIcon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
+          </svg>
+        </button>
+      </div>
+      <span class="hint">
+        <a id="keyLink" href="#" target="_blank" rel="noopener">Where's my ingest key?</a>
+      </span>
+    </div>
+
+    <div id="testResult" class="test-result" role="status" aria-live="polite"></div>
+
+    <div class="btn-row">
+      <button class="btn btn-ghost" id="connect-skip" type="button">Skip for now</button>
+      <div class="right">
+        <button class="btn" id="connect-test" type="button">Test connection</button>
+        <button class="btn btn-accent" id="connect-next" type="button" disabled>Continue</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Step 2: Pin -->
+  <div class="step-card card" id="step-2" role="region" aria-label="Pin the extension">
+    <h2>Pin &amp; open the side-panel</h2>
+    <p class="sub">Two quick steps so you can reach Apex Sales in one click.</p>
+
+    <div class="pin-steps">
+      <div class="pin-step">
+        <div class="num">1</div>
+        <div class="text">
+          Click the <strong>puzzle-piece icon</strong> in your Chrome toolbar, then click the
+          <strong>pin icon</strong> next to <strong>Apex Sales</strong> so it always shows in the toolbar.
+        </div>
+      </div>
+      <div class="pin-step">
+        <div class="num">2</div>
+        <div class="text">
+          Click the <strong>Apex Sales icon</strong> in the toolbar (or press
+          <kbd>Ctrl+Shift+A</kbd> / <kbd>⌘⇧A</kbd> on Mac) to open the side-panel on any page.
+        </div>
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <div></div>
+      <div class="right">
+        <button class="btn btn-accent" id="done-btn" type="button">Done — close this tab</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Advanced (always visible, collapsible) -->
+  <div>
+    <button class="advanced-toggle" id="advanced-toggle" type="button" aria-expanded="false" aria-controls="advanced-body">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+      Advanced settings
+    </button>
+    <div class="advanced-body" id="advanced-body" role="region" aria-label="Advanced settings">
+
+      <div class="toggle-row">
+        <div class="toggle-label">
+          <strong>Daily auto-harvest</strong>
+          <span>Runs your selected search daily; only while Chrome is open.</span>
+        </div>
+        <label class="switch" aria-label="Enable daily auto-harvest">
+          <input type="checkbox" id="autoHarvestEnabled" />
+          <span class="track"></span>
+        </label>
+      </div>
+
+    </div>
+  </div>
+
+</div>
+
+<script type="module" src="onboarding.js"></script>
+</body>
+</html>

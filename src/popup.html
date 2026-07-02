@@ -1,0 +1,61 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="shared.css" />
+<style>
+  /* Tokens (incl. dark mode) come from shared.css; only structural popup CSS lives here. */
+  * { box-sizing: border-box; }
+  body {
+    width: 240px; margin: 0; padding: 16px;
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    color: var(--color-ink); background: var(--color-bg);
+    -webkit-font-smoothing: antialiased;
+  }
+  .head {
+    display: flex; align-items: center; gap: 10px;
+    padding-bottom: 12px; margin-bottom: 13px;
+    border-bottom: 1px solid var(--color-border);
+  }
+  .head img { width: 32px; height: 32px; object-fit: contain; flex-shrink: 0; }
+  .head .titles { flex: 1; min-width: 0; }
+  .head h1 { font-size: 13.5px; font-weight: 650; margin: 0; letter-spacing: -.01em; color: var(--color-ink); }
+  .conn {
+    display: flex; align-items: center; gap: 5px;
+    font-size: 10px; font-weight: 600; color: var(--color-ink-faint); white-space: nowrap;
+    margin-top: 2px;
+  }
+  .conn::before {
+    content: ""; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--color-ink-faint); flex-shrink: 0;
+  }
+  .conn.ok::before { background: var(--color-live); }
+  .conn.err::before { background: var(--color-danger); }
+  button {
+    width: 100%; cursor: pointer; font-family: inherit; white-space: nowrap;
+    display: flex; align-items: center; justify-content: center; gap: 7px;
+    border-radius: 9999px; transition: background .14s ease, border-color .14s ease, transform .04s;
+  }
+  button:active { transform: translateY(.5px); }
+  .btn-accent {
+    padding: 11px; font-size: 13px; font-weight: 600;
+    color: var(--color-ink); background: var(--color-accent); border: 1px solid transparent;
+  }
+  .btn-accent:hover { background: var(--color-accent-dim); }
+</style>
+</head>
+<body>
+  <div class="head">
+    <img src="logo.png" alt="Apex Sales" />
+    <div class="titles">
+      <h1>Apex Sales</h1>
+      <div id="conn" class="conn" title="Connection status">Checking…</div>
+    </div>
+  </div>
+  <button id="openBtn" class="btn-accent" type="button">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+    Open Apex Sales
+  </button>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

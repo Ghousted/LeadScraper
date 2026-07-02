@@ -1,0 +1,435 @@
+/* ============================================================================
+   Apex Sales — shared.css
+   Design tokens + component classes for the side panel + popup.
+   Accent discipline: yellow appears in exactly TWO places per view —
+   the active rail item's 2px left border and the primary/send button.
+   ============================================================================ */
+
+:root {
+  /* Surfaces */
+  --color-bg: #f9fbf2;
+  --color-surface: #ffffff;
+  --color-surface-2: #eff2e5;
+  --color-surface-3: #e6ead8;
+
+  /* Borders */
+  --color-border: rgba(19, 14, 48, 0.08);
+  --color-border-bright: rgba(19, 14, 48, 0.16);
+
+  /* Ink */
+  --color-ink: #130e30;
+  --color-ink-dim: #5f5c6e;
+  --color-ink-faint: #8b8896;
+
+  /* Accent + status */
+  --color-accent: #ffe228;
+  --color-accent-dim: #f4d400;
+  --color-live: #34b357;
+  --color-warn: #e09a1b;
+  --color-danger: #d6453f;
+  --color-info: #4f5bd5;
+
+  /* Radii */
+  --radius-card: 14px;
+  --radius-input: 11px;
+  --radius-pill: 9999px;
+
+  /* Elevation */
+  --shadow: 0 1px 3px rgba(19, 14, 48, 0.08);
+  --shadow-hover: 0 4px 12px rgba(19, 14, 48, 0.12);
+
+  /* Motion */
+  --motion: 0.16s ease-out;
+  --motion-fast: 0.14s ease-out;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+body {
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  color: var(--color-ink);
+  background: var(--color-bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, h4 { margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+
+/* ---------------------------------------------------------------------------
+   Buttons
+   --------------------------------------------------------------------------- */
+.btn {
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 10px 14px;
+  min-height: 36px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border);
+  color: var(--color-ink);
+  background: var(--color-surface);
+  transition: background var(--motion-fast), border-color var(--motion-fast),
+    box-shadow var(--motion-fast), transform 0.04s;
+}
+.btn:hover { background: var(--color-surface-2); }
+.btn:active { transform: translateY(0.5px); }
+.btn:disabled { opacity: 0.5; cursor: default; }
+.btn:focus-visible { outline: 2px solid var(--color-info); outline-offset: 2px; }
+
+/* Primary / send — one of the two allowed accent spots. */
+.btn-accent {
+  color: var(--color-ink);
+  background: var(--color-accent);
+  border-color: transparent;
+}
+.btn-accent:hover { background: var(--color-accent-dim); }
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--color-ink-dim);
+}
+.btn-ghost:hover { background: var(--color-surface-2); color: var(--color-ink); }
+
+.btn-icon {
+  padding: 0;
+  width: 32px;
+  min-height: 32px;
+  height: 32px;
+  border-radius: var(--radius-pill);
+  border-color: transparent;
+  background: transparent;
+  color: var(--color-ink-dim);
+  flex-shrink: 0;
+}
+.btn-icon:hover { background: var(--color-surface-2); color: var(--color-ink); }
+.btn-icon svg { width: 18px; height: 18px; }
+
+/* ---------------------------------------------------------------------------
+   Cards
+   --------------------------------------------------------------------------- */
+.card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  padding: 14px;
+  box-shadow: var(--shadow);
+  transition: box-shadow var(--motion-fast), border-color var(--motion-fast);
+}
+.card:hover { box-shadow: var(--shadow-hover); }
+
+/* ---------------------------------------------------------------------------
+   Inputs
+   --------------------------------------------------------------------------- */
+.input {
+  width: 100%;
+  font-family: inherit;
+  font-size: 14px;
+  color: var(--color-ink);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-bright);
+  border-radius: var(--radius-input);
+  padding: 10px 12px;
+  min-height: 36px;
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast);
+}
+.input::placeholder { color: var(--color-ink-faint); }
+.input:focus {
+  outline: none;
+  border-color: var(--color-info);
+  box-shadow: 0 0 0 3px rgba(79, 91, 213, 0.14);
+}
+textarea.input { resize: vertical; line-height: 1.5; }
+
+/* ---------------------------------------------------------------------------
+   Chip / pill
+   --------------------------------------------------------------------------- */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  color: var(--color-ink-dim);
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-border);
+  white-space: nowrap;
+}
+.chip.live { color: var(--color-live); background: rgba(52, 179, 87, 0.12); border-color: transparent; }
+.chip.warn { color: var(--color-warn); background: rgba(224, 154, 27, 0.12); border-color: transparent; }
+.chip.danger { color: var(--color-danger); background: rgba(214, 69, 63, 0.12); border-color: transparent; }
+.chip.info { color: var(--color-info); background: rgba(79, 91, 213, 0.12); border-color: transparent; }
+
+/* ---------------------------------------------------------------------------
+   Rail (icon navigation) — 56px column of .rail-item buttons.
+   Active item gets a 2px accent left border (one of two allowed accent spots).
+   --------------------------------------------------------------------------- */
+.rail {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 56px;
+  flex-shrink: 0;
+  padding: 8px 0;
+  background: var(--color-surface-2);
+  border-right: 1px solid var(--color-border);
+}
+.rail-item {
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  padding: 9px 2px;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--color-ink-faint);
+  transition: color var(--motion-fast), background var(--motion-fast);
+}
+.rail-item svg { width: 20px; height: 20px; }
+.rail-item:hover { color: var(--color-ink-dim); background: var(--color-surface-3); }
+.rail-item:focus-visible { outline: 2px solid var(--color-info); outline-offset: -2px; }
+.rail-item.active {
+  color: var(--color-ink);
+  border-left-color: var(--color-accent);
+  background: var(--color-surface-3);
+}
+
+/* ---------------------------------------------------------------------------
+   Views — each view lives in a .view container; router hides inactive ones.
+   --------------------------------------------------------------------------- */
+.view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.view-stub {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+  color: var(--color-ink-faint);
+  font-size: 14px;
+}
+
+/* ---------------------------------------------------------------------------
+   Toasts — transient notices in the #toasts layer.
+   --------------------------------------------------------------------------- */
+.toast {
+  pointer-events: auto;
+  min-width: 180px;
+  max-width: 320px;
+  padding: 10px 14px;
+  border-radius: var(--radius-input);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-bright);
+  box-shadow: var(--shadow-hover);
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity var(--motion), transform var(--motion);
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+.toast.ok { border-left: 3px solid var(--color-live); }
+.toast.warn { border-left: 3px solid var(--color-warn); }
+.toast.danger { border-left: 3px solid var(--color-danger); }
+.toast.info { border-left: 3px solid var(--color-info); }
+
+/* ---------------------------------------------------------------------------
+   Reconnect banner — slides in from the top when the panel loses the backend.
+   --------------------------------------------------------------------------- */
+.reconnect {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  height: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+  background: rgba(224, 154, 27, 0.14);
+  border-bottom: 1px solid transparent;
+  transition: height var(--motion), padding var(--motion), border-color var(--motion);
+}
+.reconnect.show {
+  height: 40px;
+  border-bottom-color: var(--color-border);
+}
+.reconnect .reconnect-msg { flex: 1; min-width: 0; }
+.reconnect button {
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-bright);
+  border-radius: var(--radius-pill);
+  padding: 5px 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.reconnect button:hover { background: var(--color-surface-2); }
+
+/* ---------------------------------------------------------------------------
+   Connection dot — pulsing green when ok, static red when err.
+   --------------------------------------------------------------------------- */
+.conn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-ink-faint);
+  white-space: nowrap;
+}
+.conn::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-ink-faint);
+  flex-shrink: 0;
+}
+.conn.ok { color: var(--color-live); }
+.conn.ok::before {
+  background: var(--color-live);
+  animation: conn-pulse 4s ease-in-out infinite;
+}
+.conn.err { color: var(--color-danger); }
+.conn.err::before { background: var(--color-danger); }
+
+@keyframes conn-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(52, 179, 87, 0.5); }
+  50% { box-shadow: 0 0 0 4px rgba(52, 179, 87, 0); }
+}
+
+/* ---------------------------------------------------------------------------
+   Chat bubbles — AI (meadow, left) / me (white, right).
+   --------------------------------------------------------------------------- */
+.msg {
+  max-width: 82%;
+  padding: 9px 12px;
+  border-radius: var(--radius-card);
+  font-size: 14px;
+  line-height: 1.5;
+  word-wrap: break-word;
+  white-space: pre-wrap;
+}
+.msg.ai {
+  align-self: flex-start;
+  color: var(--color-ink);
+  background: var(--color-surface-2);
+  border-bottom-left-radius: 4px;
+}
+.msg.me {
+  align-self: flex-end;
+  color: var(--color-ink);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-bottom-right-radius: 4px;
+}
+
+/* ---------------------------------------------------------------------------
+   Score ring — circular gauge for lead scores (0–100).
+   Color the ring via a modifier class; drive the arc via --score (0–100).
+   --------------------------------------------------------------------------- */
+.score-ring {
+  --score: 0;
+  --ring-color: var(--color-ink-faint);
+  position: relative;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: conic-gradient(
+    var(--ring-color) calc(var(--score) * 1%),
+    var(--color-surface-2) 0
+  );
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.score-ring::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background: var(--color-surface);
+}
+.score-ring .score-val {
+  position: relative;
+  z-index: 1;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-ink);
+}
+.score-ring.hot { --ring-color: var(--color-live); }
+.score-ring.warm { --ring-color: var(--color-warn); }
+.score-ring.cold { --ring-color: var(--color-info); }
+
+/* ---------------------------------------------------------------------------
+   Reduced motion
+   --------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Dark mode — invert bg/ink; accent unchanged.
+   --------------------------------------------------------------------------- */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-bg: #14131c;
+    --color-surface: #1e1c28;
+    --color-surface-2: #26242f;
+    --color-surface-3: #302d3a;
+
+    --color-border: rgba(255, 255, 255, 0.08);
+    --color-border-bright: rgba(255, 255, 255, 0.18);
+
+    --color-ink: #f3f1fb;
+    --color-ink-dim: #b6b2c6;
+    --color-ink-faint: #83809a;
+
+    /* accent unchanged */
+    --color-accent: #ffe228;
+    --color-accent-dim: #f4d400;
+
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+    --shadow-hover: 0 4px 12px rgba(0, 0, 0, 0.5);
+  }
+}
