@@ -43,8 +43,9 @@ import { STORAGE, proxyOrigin } from "../lib/config.js";
 /** Cached element refs (populated in mount()). */
 let els = null;
 
-/** Controller returned by the Salesforce connectCard, used by the sandbox
- *  toggle's inline "Reconnect" hint. */
+/** Controllers returned by the connectCards — used to re-sync each card's state
+ *  on every onShow(), and by the sandbox toggle's inline "Reconnect" hint. */
+let hsCardCtrl = null;
 let sfCardCtrl = null;
 
 // ---------------------------------------------------------------------------
@@ -187,7 +188,7 @@ export function mount(rootEl) {
   };
 
   // --- Connect cards ---------------------------------------------------
-  connectCard({
+  hsCardCtrl = connectCard({
     el: els.ccHub,
     api: hubspot,
     name: "HubSpot",
@@ -239,6 +240,8 @@ export async function onShow() {
   els.proxy.placeholder = effectiveProxy;
   hideSandboxHint();
 
+  hsCardCtrl?.sync();
+  sfCardCtrl?.sync();
   refreshConn();
 }
 
@@ -262,7 +265,7 @@ function connectCard({ el, api, name, copy, onChange }) {
     } else if (state === "connected") {
       sub.textContent = copy.connected;
       ctrl.innerHTML =
-        `<span class="chip live">✓ Connected</span>` +
+        `<span class="chip live">Connected</span>` +
         `<button type="button" class="btn-icon compact cc-disconnect" aria-label="Disconnect ${name}">${UNLINK_ICON}</button>`;
     } else if (state === "error") {
       sub.textContent = "Couldn't connect — try again";
@@ -291,9 +294,10 @@ function connectCard({ el, api, name, copy, onChange }) {
     });
   }
 
-  api.isConnected().then((c) => render(c ? "connected" : "idle"));
+  function sync() { return api.isConnected().then((c) => render(c ? "connected" : "idle")); }
+  sync();
 
-  return { forceIdle: () => render("idle") };
+  return { forceIdle: () => render("idle"), sync };
 }
 
 // ---------------------------------------------------------------------------
