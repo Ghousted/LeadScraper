@@ -837,7 +837,11 @@ async function runTurn(userMessage, opts = {}) {
   try {
     const context = activeContext();
     const model = await geminiModel();
-    const thread = messages.map((m) => ({ role: m.role, content: m.content }));
+    // Exclude slash-command pills and card-only turns (empty content): Gemini 400s
+    // on empty-text parts, which would otherwise brick the thread after /add-lead.
+    const thread = messages
+      .filter((m) => !m.slash && m.content && m.content.trim())
+      .map((m) => ({ role: m.role, content: m.content }));
 
     for await (const delta of streamChat({ messages: thread, context, model, key })) {
       if (!started) {
