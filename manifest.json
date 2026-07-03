@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Apex Sales",
   "version": "0.3.0",
-  "description": "Harvest behind-login posts from the page you're on into SalesOS for scoring.",
+  "description": "Capture leads from the page you're on straight into HubSpot and Salesforce, with a Gemini AI co-pilot.",
   "permissions": ["storage", "scripting", "activeTab", "tabs", "sidePanel", "identity"],
   "host_permissions": [
     "https://api.hubapi.com/*",
