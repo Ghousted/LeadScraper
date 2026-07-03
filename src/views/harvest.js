@@ -1,53 +1,61 @@
 // ============================================================================
 // Apex Sales — Harvest view
-// Port of popup-original.js logic into the side-panel view contract.
+// Local capture pipeline (no backend). Two flows, both run IN THIS PANEL context:
 //
-// PORTED VERBATIM (behaviour-preserving):
-//   loadSearches, createSearch, resolveSearch, setType, getTargetUrls,
-//   addTargetRow, saveDraft/restoreDraft, harvest handler (HARVEST message),
-//   run handler (RUN_AUTONOMOUS message), stop handler, startPoller/applyRunStatus.
+//   1. "Capture this page" — scrape the active tab and route the person through
+//      capture-crm.js (captureFromTab), which upserts the local lead store and
+//      syncs to every CONNECTED CRM. First-lead confetti + "saved" toast fire
+//      inside capture-crm; this view adds a status line + review affordance.
 //
-// NEW / ELEVATED DOM:
-//   - Search cards list instead of <select> (GET /api/capture/searches)
-//   - Platform segmented control with real brand SVGs (from popup-original.html)
-//   - Roomier goal/keywords inputs using shared.css .input
-//   - Structured progress bar derived from runStatus.text "Target X/Y" parsing
-//   - Rolling status-line history (in-view, no navigator changes)
-//   - toast("N leads captured") on done, review link
-//   - Auth 401/403 → showReconnect()
+//   2. "Start harvest" — a panel-side target run. buildTargetUrls() turns the
+//      GOAL/keywords/target-group inputs into an ordered page list; for each we
+//      open a background tab, inject the classic content-script scraper, HARVEST
+//      its posts, map each post → person, and captureLead() it. Progress is a
+//      local runStatus-shaped object surfaced in the pinned progress strip.
 //
-// Conforms to view contract: export mount(rootEl) + onShow().
-// Uses helpers from panel.js: getCfg, toast, showReconnect, showView.
-// Sends the same messages as popup-original: RUN_AUTONOMOUS, SEND_CAPTURE, HARVEST.
+// The removed background autonomous-run / send-capture handlers are NOT used —
+// the HARVEST message here targets the content script inside the run tab
+// (content.js), exactly as a page scraper should.
+//
+// Conforms to the view contract: export mount(rootEl) + onShow().
+// Imports only { toast, showReconnect, showView } from panel.js — no
+// backend-config helper.
 // ============================================================================
 
-import { getCfg, toast, showReconnect, showView } from "../panel.js";
-import { burst } from "../lib/confetti.js";
+import { toast, showReconnect, showView } from "../panel.js";
+import { captureFromTab, captureLead, personFromContext } from "../lib/capture-crm.js";
+import { buildTargetUrls } from "../lib/targets.js";
+import * as hubspot from "../lib/hubspot.js";
+import * as salesforce from "../lib/salesforce.js";
+import * as leadstore from "../lib/leadstore.js";
+import { STORAGE } from "../lib/config.js";
 
 // ---------------------------------------------------------------------------
 // Module-level state
 // ---------------------------------------------------------------------------
 
-/** The currently selected search id, or "__new__", or "". */
-let selectedSearchId = "";
-
-/** The current channel: "search" (public/server) | "extension" (behind-login). */
-let currentChannel = "extension";
-
-/** The current platform for extension searches: "linkedin" | "facebook". */
+/** Current platform: "public" | "linkedin" | "facebook". */
 let currentPlatform = "linkedin";
 
-/** Interval id for the progress poller. */
-let pollId = null;
-
-/** Buffer of live status strings seen during a run. */
+/** Rolling buffer of status strings seen during a run. */
 let statusHistory = [];
 
-/** Whether a run is currently in progress in the UI. */
+/** Whether a target run is currently in progress. */
 let runActive = false;
+
+/** Cooperative-cancel + pause flags for the run loop. */
+let runCancel = false;
+let paused = false;
+
+/** Draft is restored once per panel session, not on every tab switch. */
+let restored = false;
 
 /** Cached element refs — populated in mount(). */
 let els = null;
+
+// Timing helpers for the human-paced run loop.
+const rand = (min, max) => min + Math.floor(Math.random() * (max - min));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------------------------------------------------------------------
 // mount() — build the UI once
@@ -62,83 +70,80 @@ export function mount(rootEl) {
       <!-- Scrollable content area -->
       <div class="hv-body" id="hvBody">
 
-        <!-- Search card picker -->
+        <!-- New search composer -->
         <section class="hv-section">
-          <div class="hv-section-label">Search</div>
-          <div class="hv-search-cards" id="hvSearchCards">
-            <div class="hv-card hv-card-loading" id="hvCardsLoading">
-              <span class="hv-spin"></span> Loading searches…
+          <div class="hv-section-label">New search</div>
+          <div class="hv-new-form" id="hvNewForm">
+
+            <!-- Goal -->
+            <div class="hv-field">
+              <label class="hv-label" for="hvGoal">Who you're looking for</label>
+              <textarea
+                id="hvGoal"
+                class="input hv-goal-input"
+                rows="2"
+                placeholder="e.g. VP / Head of Marketing at Series C+ SaaS"
+              ></textarea>
+            </div>
+
+            <!-- Platform segmented control -->
+            <div class="hv-field">
+              <div class="hv-label">Platform</div>
+              <div class="hv-seg" role="group" aria-label="Platform">
+                <button type="button" class="hv-seg-btn" data-type="public" aria-pressed="false">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                  Public
+                </button>
+                <button type="button" class="hv-seg-btn hv-seg-active" data-type="linkedin" aria-pressed="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="#0A66C2" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 01-2.063-2.065 2.064 2.064 0 112.063 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg>
+                  LinkedIn
+                </button>
+                <button type="button" class="hv-seg-btn" data-type="facebook" aria-pressed="false">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="#0866FF" aria-hidden="true"><path d="M9.101 23.691v-7.98H6.627v-3.667h2.474v-1.58c0-4.085 1.848-5.978 5.858-5.978.401 0 .955.042 1.468.103a8.68 8.68 0 0 1 1.141.195v3.325a8.623 8.623 0 0 0-.653-.036 26.805 26.805 0 0 0-.733-.009c-.707 0-1.259.096-1.675.309a1.686 1.686 0 0 0-.679.622c-.258.42-.374.995-.374 1.752v1.297h3.919l-.386 2.103-.287 1.564h-3.246v8.245C19.396 23.238 24 18.179 24 12.044c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.628 3.874 10.35 9.101 11.647Z"/></svg>
+                  Facebook
+                </button>
+              </div>
+            </div>
+
+            <!-- Keywords -->
+            <div class="hv-field">
+              <label class="hv-label" for="hvKeywords">Keywords <span class="hv-hint-inline">(comma-separated)</span></label>
+              <input
+                id="hvKeywords"
+                class="input"
+                type="text"
+                placeholder="attribution, RevOps, pipeline"
+              />
+            </div>
+
+            <!-- Facebook target group URLs (revealed only when facebook selected) -->
+            <div class="hv-field" id="hvTargetsRow" style="display:none">
+              <div class="hv-label">Target groups <span class="hv-hint-inline">(optional)</span></div>
+              <p class="hv-hint">Keywords above search all of Facebook. Add group or search URLs to focus on specific communities.</p>
+              <div id="hvTargetList"></div>
+              <button type="button" id="hvAddTarget" class="btn hv-add-url-btn">＋ Add group URL</button>
             </div>
           </div>
         </section>
 
-        <!-- New-search form (shown when "__new__" card is selected) -->
-        <div class="hv-new-form" id="hvNewForm" style="display:none">
-
-          <!-- Goal -->
-          <div class="hv-field">
-            <label class="hv-label" for="hvGoal">Who you're looking for</label>
-            <textarea
-              id="hvGoal"
-              class="input hv-goal-input"
-              rows="2"
-              placeholder="e.g. people looking for a condo in Austin"
-            ></textarea>
-          </div>
-
-          <!-- Platform segmented control -->
-          <div class="hv-field">
-            <div class="hv-label">Platform</div>
-            <div class="hv-seg" role="group" aria-label="Platform">
-              <button type="button" class="hv-seg-btn" data-type="public" aria-pressed="false">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                Public
-              </button>
-              <button type="button" class="hv-seg-btn hv-seg-active" data-type="linkedin" aria-pressed="true">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="#0A66C2" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 01-2.063-2.065 2.064 2.064 0 112.063 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg>
-                LinkedIn
-              </button>
-              <button type="button" class="hv-seg-btn" data-type="facebook" aria-pressed="false">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="#0866FF" aria-hidden="true"><path d="M9.101 23.691v-7.98H6.627v-3.667h2.474v-1.58c0-4.085 1.848-5.978 5.858-5.978.401 0 .955.042 1.468.103a8.68 8.68 0 0 1 1.141.195v3.325a8.623 8.623 0 0 0-.653-.036 26.805 26.805 0 0 0-.733-.009c-.707 0-1.259.096-1.675.309a1.686 1.686 0 0 0-.679.622c-.258.42-.374.995-.374 1.752v1.297h3.919l-.386 2.103-.287 1.564h-3.246v8.245C19.396 23.238 24 18.179 24 12.044c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.628 3.874 10.35 9.101 11.647Z"/></svg>
-                Facebook
-              </button>
-            </div>
-          </div>
-
-          <!-- Keywords -->
-          <div class="hv-field">
-            <label class="hv-label" for="hvKeywords">Keywords <span class="hv-hint-inline">(comma-separated)</span></label>
-            <input
-              id="hvKeywords"
-              class="input"
-              type="text"
-              placeholder="looking for a condo, need a realtor"
-            />
-          </div>
-
-          <!-- Facebook target group URLs (revealed only when facebook selected) -->
-          <div class="hv-field" id="hvTargetsRow" style="display:none">
-            <div class="hv-label">Target groups <span class="hv-hint-inline">(optional)</span></div>
-            <p class="hv-hint">Keywords above search all of Facebook. Add group or search URLs to focus on specific communities.</p>
-            <div id="hvTargetList"></div>
-            <button type="button" id="hvAddTarget" class="btn hv-add-url-btn">＋ Add group URL</button>
-          </div>
-        </div>
-
         <!-- Actions -->
         <div class="hv-actions">
-          <button id="hvRun" class="btn btn-accent hv-run-btn" type="button">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-            Run auto-harvest
+          <button id="hvCapture" class="btn btn-accent hv-run-btn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+            Capture this page
           </button>
           <div class="hv-actions-row">
+            <button id="hvRun" class="btn" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+              Start harvest
+            </button>
+            <button id="hvPause" class="btn" type="button" style="display:none">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+              Pause
+            </button>
             <button id="hvStop" class="btn hv-stop-btn" type="button" style="display:none">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
               Stop
-            </button>
-            <button id="hvHarvest" class="btn" type="button">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
-              Harvest this page
             </button>
           </div>
         </div>
@@ -146,8 +151,14 @@ export function mount(rootEl) {
         <!-- Status / errors -->
         <div id="hvStatus" class="hv-status" role="status" aria-live="polite" style="display:none"></div>
 
-        <!-- Review link (shown after run completes with stored > 0) -->
-        <a id="hvReviewLink" class="hv-review-link" href="#" target="_blank" rel="noreferrer" style="display:none"></a>
+        <!-- Review affordance (shown after a capture/run stores > 0) -->
+        <button id="hvReviewLink" class="hv-review-link" type="button" style="display:none"></button>
+
+        <!-- Recent captured batches -->
+        <section class="hv-section" id="hvRecentSection" style="display:none">
+          <div class="hv-section-label">Recent</div>
+          <div class="hv-recent" id="hvRecent"></div>
+        </section>
 
       </div><!-- /.hv-body -->
 
@@ -161,6 +172,7 @@ export function mount(rootEl) {
           <span class="hv-run-text" id="hvRunText"></span>
           <span class="hv-run-count" id="hvRunCount"></span>
         </div>
+        <div class="hv-crm-sync" id="hvCrmSync" style="display:none"></div>
         <div class="hv-status-history" id="hvStatusHistory"></div>
       </div>
 
@@ -169,28 +181,30 @@ export function mount(rootEl) {
 
   els = {
     body: rootEl.querySelector("#hvBody"),
-    searchCards: rootEl.querySelector("#hvSearchCards"),
-    cardsLoading: rootEl.querySelector("#hvCardsLoading"),
     newForm: rootEl.querySelector("#hvNewForm"),
     goal: rootEl.querySelector("#hvGoal"),
     keywords: rootEl.querySelector("#hvKeywords"),
     targetsRow: rootEl.querySelector("#hvTargetsRow"),
     targetList: rootEl.querySelector("#hvTargetList"),
     addTarget: rootEl.querySelector("#hvAddTarget"),
+    capture: rootEl.querySelector("#hvCapture"),
     run: rootEl.querySelector("#hvRun"),
+    pause: rootEl.querySelector("#hvPause"),
     stop: rootEl.querySelector("#hvStop"),
-    harvest: rootEl.querySelector("#hvHarvest"),
     statusEl: rootEl.querySelector("#hvStatus"),
     reviewLink: rootEl.querySelector("#hvReviewLink"),
+    recentSection: rootEl.querySelector("#hvRecentSection"),
+    recent: rootEl.querySelector("#hvRecent"),
     progressShell: rootEl.querySelector("#hvProgressShell"),
     progressBar: rootEl.querySelector("#hvProgressBar"),
     runDot: rootEl.querySelector("#hvRunDot"),
     runText: rootEl.querySelector("#hvRunText"),
     runCount: rootEl.querySelector("#hvRunCount"),
+    crmSync: rootEl.querySelector("#hvCrmSync"),
     statusHistory: rootEl.querySelector("#hvStatusHistory"),
   };
 
-  // Wire segmented control
+  // Segmented control
   rootEl.querySelectorAll(".hv-seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => setType(btn.dataset.type));
   });
@@ -199,20 +213,22 @@ export function mount(rootEl) {
   addTargetRow();
   els.addTarget.addEventListener("click", () => addTargetRow().focus());
 
-  // Draft persistence: bubble input events up from the new-form
+  // Draft persistence: bubble input events up from the composer
   els.newForm.addEventListener("input", saveDraft);
 
-  // Enter from goal/keywords fires run
-  [els.goal, els.keywords].forEach((el) => {
-    el.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); els.run.click(); }
-    });
+  // Enter in keywords starts a harvest run
+  els.keywords.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); els.run.click(); }
   });
 
   // Action buttons
+  els.capture.addEventListener("click", onCapture);
   els.run.addEventListener("click", onRun);
-  els.harvest.addEventListener("click", onHarvest);
+  els.pause.addEventListener("click", onPause);
   els.stop.addEventListener("click", onStop);
+  els.reviewLink.addEventListener("click", () => showView("leads"));
+
+  updateRunLabel();
 }
 
 // ---------------------------------------------------------------------------
@@ -220,218 +236,44 @@ export function mount(rootEl) {
 // ---------------------------------------------------------------------------
 
 export async function onShow() {
-  await loadSearches();
-  await restoreDraft();
-
-  // If a run is in progress (view reopened mid-run), reflect busy state + poll.
-  const { runStatus } = await chrome.storage.local.get("runStatus");
-  if (runStatus && !runStatus.done && runStatus.text) {
-    setRunActive(true);
-    startPoller();
-  } else if (runStatus?.done && runStatus.stored > 0) {
-    const { salesUrl } = await getCfg();
-    showReview(salesUrl, runStatus.stored);
+  if (!restored) {
+    restored = true;
+    await restoreDraft();
   }
-  applyRunStatus(runStatus);
+  await renderRecent();
 }
 
 // ---------------------------------------------------------------------------
-// loadSearches — fetch searches list and render cards
-// (Ported from popup-original.js loadSearches, adapted for card UI)
-// ---------------------------------------------------------------------------
-
-async function loadSearches() {
-  const { salesUrl, ingestKey } = await getCfg();
-
-  // Show loading state
-  if (els.searchCards) {
-    els.searchCards.innerHTML = `<div class="hv-card hv-card-loading"><span class="hv-spin"></span> Loading…</div>`;
-  }
-
-  if (!salesUrl || !ingestKey) {
-    renderSearchCards([], { error: "Configure settings first." });
-    showReconnect("Connect to SalesOS to start harvesting");
-    showView("settings");
-    return;
-  }
-
-  try {
-    const res = await fetch(`${salesUrl}/api/capture/searches`, {
-      headers: { "x-tarsi-key": ingestKey },
-    });
-    const data = await res.json().catch(() => ({}));
-
-    if (!res.ok) {
-      if (res.status === 401 || res.status === 403) {
-        showReconnect("Re-connect to load your searches");
-      }
-      renderSearchCards([], { error: data?.error || `Auth failed (${res.status})` });
-      return;
-    }
-
-    const items = data?.searches || [];
-    renderSearchCards(items);
-
-    // Auto-select "__new__" if no searches yet
-    if (!items.length) {
-      selectSearch("__new__");
-    }
-  } catch {
-    renderSearchCards([], { error: "Could not reach SalesOS." });
-    showReconnect();
-  }
-}
-
-// ---------------------------------------------------------------------------
-// renderSearchCards — builds card list from fetched searches
-// ---------------------------------------------------------------------------
-
-function renderSearchCards(searches, opts = {}) {
-  if (!els) return;
-  els.searchCards.innerHTML = "";
-
-  if (opts.error) {
-    const msg = document.createElement("div");
-    msg.className = "hv-card hv-card-error";
-    msg.textContent = opts.error;
-    els.searchCards.appendChild(msg);
-    // Still show the "new search" card so user can create one
-  }
-
-  // "＋ New search" card — always present
-  const newCard = makeSearchCard("__new__", "＋ New search", "", "");
-  els.searchCards.appendChild(newCard);
-
-  for (const s of searches) {
-    const card = makeSearchCard(
-      s.id,
-      s.goal,
-      s.platform || "",
-      s.channel || "extension",
-    );
-    els.searchCards.appendChild(card);
-  }
-
-  // Re-apply selection (persist whichever was previously selected if still present)
-  const cards = els.searchCards.querySelectorAll(".hv-search-card");
-  let reselected = false;
-  cards.forEach((c) => {
-    if (c.dataset.id === selectedSearchId) {
-      c.classList.add("hv-search-card--active");
-      reselected = true;
-    }
-  });
-  if (!reselected) {
-    // Default: first card ("__new__" or the first search)
-    selectSearch(cards[0]?.dataset.id || "__new__");
-  }
-}
-
-function makeSearchCard(id, label, platform, channel) {
-  const card = document.createElement("button");
-  card.type = "button";
-  card.className = "hv-search-card";
-  card.dataset.id = id;
-  card.dataset.platform = platform;
-  card.dataset.channel = channel;
-
-  if (id === "__new__") {
-    card.innerHTML = `<span class="hv-card-new-icon">＋</span><span class="hv-card-label">New search</span>`;
-  } else {
-    const icon = platformIcon(platform);
-    card.innerHTML = `${icon}<span class="hv-card-label"></span>`;
-    card.querySelector(".hv-card-label").textContent = label;
-  }
-
-  card.addEventListener("click", () => selectSearch(id));
-  return card;
-}
-
-function platformIcon(platform) {
-  if (platform === "linkedin") {
-    return `<svg class="hv-card-icon" width="14" height="14" viewBox="0 0 24 24" fill="#0A66C2" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 01-2.063-2.065 2.064 2.064 0 112.063 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg>`;
-  }
-  if (platform === "facebook") {
-    return `<svg class="hv-card-icon" width="14" height="14" viewBox="0 0 24 24" fill="#0866FF" aria-hidden="true"><path d="M9.101 23.691v-7.98H6.627v-3.667h2.474v-1.58c0-4.085 1.848-5.978 5.858-5.978.401 0 .955.042 1.468.103a8.68 8.68 0 0 1 1.141.195v3.325a8.623 8.623 0 0 0-.653-.036 26.805 26.805 0 0 0-.733-.009c-.707 0-1.259.096-1.675.309a1.686 1.686 0 0 0-.679.622c-.258.42-.374.995-.374 1.752v1.297h3.919l-.386 2.103-.287 1.564h-3.246v8.245C19.396 23.238 24 18.179 24 12.044c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.628 3.874 10.35 9.101 11.647Z"/></svg>`;
-  }
-  // public / globe
-  return `<svg class="hv-card-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
-}
-
-function selectSearch(id) {
-  selectedSearchId = id;
-
-  // Persist top-level so Leads view can read it (only real search ids, not "__new__")
-  if (id && id !== "__new__") {
-    chrome.storage.local.set({ selectedSearchId: id });
-  }
-
-  // Update card active state
-  if (els) {
-    els.searchCards.querySelectorAll(".hv-search-card").forEach((c) => {
-      c.classList.toggle("hv-search-card--active", c.dataset.id === id);
-    });
-
-    // Show/hide new-search form
-    const showNew = id === "__new__";
-    els.newForm.style.display = showNew ? "" : "none";
-
-    // Update run button label based on channel
-    updateRunLabel();
-    saveDraft();
-  }
-}
-
-// ---------------------------------------------------------------------------
-// setType — 3-way platform picker: "public" | "linkedin" | "facebook"
-// (Ported verbatim from popup-original.js setType)
+// Segmented platform picker: "public" | "linkedin" | "facebook"
 // ---------------------------------------------------------------------------
 
 function setType(value) {
   if (!els) return;
+  currentPlatform = value;
 
-  // Update segmented control visual state
   els.newForm.querySelectorAll(".hv-seg-btn").forEach((btn) => {
     const on = btn.dataset.type === value;
     btn.classList.toggle("hv-seg-active", on);
     btn.setAttribute("aria-pressed", String(on));
   });
 
-  if (value === "public") {
-    currentChannel = "search";
-    els.targetsRow.style.display = "none";
-  } else {
-    currentChannel = "extension";
-    currentPlatform = value; // "linkedin" | "facebook"
-    els.targetsRow.style.display = value === "facebook" ? "" : "none";
-  }
-
+  els.targetsRow.style.display = value === "facebook" ? "" : "none";
   updateRunLabel();
   saveDraft();
 }
 
-// Update the run button label and harvest button visibility
+// Public search runs server-side and has no local target list — disable the run.
 function updateRunLabel() {
-  if (!els) return;
-  if (els.run.disabled && runActive) return; // don't clobber busy spinner
-
-  // Determine channel for the selected search
-  let isPublic = false;
-  if (selectedSearchId === "__new__") {
-    isPublic = currentChannel === "search";
-  } else {
-    const activeCard = els.searchCards?.querySelector(".hv-search-card--active");
-    isPublic = activeCard?.dataset.channel === "search";
-  }
-
-  const svgPlay = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>`;
-  els.run.innerHTML = `${svgPlay} ${isPublic ? "Create &amp; run" : "Run auto-harvest"}`;
-  els.harvest.style.display = isPublic ? "none" : "";
+  if (!els || runActive) return;
+  const isPublic = currentPlatform === "public";
+  els.run.disabled = isPublic;
+  els.run.title = isPublic
+    ? "Public search runs server-side — pick LinkedIn or Facebook to harvest locally"
+    : "";
 }
 
 // ---------------------------------------------------------------------------
 // Facebook target URL list
-// (Ported verbatim from popup-original.js addTargetRow / getTargetUrls)
 // ---------------------------------------------------------------------------
 
 function addTargetRow(value = "") {
@@ -467,22 +309,18 @@ function getTargetUrls() {
 }
 
 // ---------------------------------------------------------------------------
-// Draft persistence
-// (Ported verbatim from popup-original.js saveDraft / restoreDraft)
+// Draft persistence (under STORAGE.draft)
 // ---------------------------------------------------------------------------
 
-function selectedType() {
-  if (!els) return "linkedin";
-  const active = els.newForm?.querySelector(".hv-seg-btn.hv-seg-active");
-  return active?.dataset.type || "linkedin";
+function splitComma(s) {
+  return String(s || "").split(",").map((x) => x.trim()).filter(Boolean);
 }
 
 function saveDraft() {
   try {
     chrome.storage.local.set({
-      draft: {
-        searchId: selectedSearchId,
-        type: selectedType(),
+      [STORAGE.draft]: {
+        type: currentPlatform,
         goal: els?.goal?.value || "",
         keywords: els?.keywords?.value || "",
         targetUrls: getTargetUrls(),
@@ -493,7 +331,7 @@ function saveDraft() {
 
 async function restoreDraft() {
   try {
-    const { draft } = await chrome.storage.local.get("draft");
+    const { [STORAGE.draft]: draft } = await chrome.storage.local.get(STORAGE.draft);
     if (!draft) return;
     if (draft.type) setType(draft.type);
     if (draft.goal && els?.goal) els.goal.value = draft.goal;
@@ -502,256 +340,264 @@ async function restoreDraft() {
       if (els?.targetList) els.targetList.innerHTML = "";
       draft.targetUrls.forEach((u) => addTargetRow(u));
     }
-    // Restore search card selection if the card still exists
-    if (draft.searchId) {
-      const match = els?.searchCards?.querySelector(`[data-id="${CSS.escape(draft.searchId)}"]`);
-      if (match) selectSearch(draft.searchId);
-    }
     updateRunLabel();
   } catch { /* ignore */ }
 }
 
 // ---------------------------------------------------------------------------
-// createSearch — POST to /api/capture/searches
-// (Ported verbatim from popup-original.js createSearch)
+// Flow 1 — Capture the current page → capture-crm.js
 // ---------------------------------------------------------------------------
 
-function splitComma(s) {
-  return s.split(",").map((x) => x.trim()).filter(Boolean);
-}
-
-async function createSearch() {
-  const goal = els?.goal?.value?.trim() || "";
-  if (!goal) {
-    showStatus("Add a goal — describe who you're looking for.");
-    shake(els.goal);
-    return null;
-  }
-  const { salesUrl, ingestKey } = await getCfg();
-  if (!salesUrl || !ingestKey) {
-    showStatus("Add your SalesOS URL + ingest key in Settings first.");
-    showReconnect();
-    showView("settings");
-    return null;
-  }
-  try {
-    const channel = currentChannel; // "search" | "extension"
-    const body = {
-      goal,
-      channel,
-      keywords: splitComma(els.keywords?.value || ""),
-      targetUrls: getTargetUrls(),
-    };
-    if (channel === "extension") {
-      body.platform = currentPlatform;
-    } else {
-      body.sources = ["web"];
-    }
-    const res = await fetch(`${salesUrl}/api/capture/searches`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-tarsi-key": ingestKey },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showStatus(data?.error || `Could not create search (${res.status})`);
-      return null;
-    }
-    await chrome.storage.local.remove("draft");
-    return data; // { id, goal, channel, platform?, keywords, targetUrls, ... }
-  } catch {
-    showStatus("Could not reach SalesOS.");
-    return null;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// resolveSearch — get the search object for the selected search or create a new one
-// (Ported verbatim from popup-original.js resolveSearch)
-// ---------------------------------------------------------------------------
-
-async function resolveSearch() {
-  if (selectedSearchId === "__new__") return await createSearch();
-  if (!selectedSearchId) {
-    showStatus('Pick a search, or choose “+ New search”.');
-    return null;
-  }
-  const { salesUrl, ingestKey } = await getCfg();
-  try {
-    const res = await fetch(`${salesUrl}/api/capture/searches`, {
-      headers: { "x-tarsi-key": ingestKey },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      showStatus(data?.error || `Could not load search (${res.status})`);
-      return null;
-    }
-    const found = (data.searches || []).find((s) => s.id === selectedSearchId);
-    if (!found) { showStatus("Could not load that search."); return null; }
-    return found;
-  } catch {
-    showStatus("Could not reach SalesOS.");
-    return null;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// onHarvest — HARVEST the current tab's page content
-// (Ported verbatim from popup-original.js $("harvest").click handler)
-// ---------------------------------------------------------------------------
-
-async function onHarvest() {
+async function onCapture() {
   hideReview();
-  const search = await resolveSearch();
-  if (!search) return;
-  if (search.channel === "search") {
-    showStatus("This is a public (server-run) search — no page to harvest.");
-    return;
-  }
-  const missionId = search.id;
-  // Persist real search id top-level so the Leads view can read it
-  chrome.storage.local.set({ selectedSearchId: search.id });
-  const { salesUrl } = await getCfg();
-
-  setBusy(els.harvest, "Harvesting…");
+  showStatus("");
+  setBusy(els.capture, "Capturing…");
   els.run.disabled = true;
+  pushStatus("Reading this page…");
 
-  const finish = () => {
-    clearBusy(els.harvest);
-    els.run.disabled = false;
-  };
-
-  showStatus("Harvesting… scroll happens on the page.");
-
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   try {
-    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["src/content.js"] });
-  } catch { /* already injected */ }
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) throw new Error("no_tab");
 
-  chrome.tabs.sendMessage(tab.id, { type: "HARVEST", opts: { maxPosts: 40, maxScrolls: 12 } }, (harvest) => {
-    if (chrome.runtime.lastError || !harvest) {
-      showStatus("Open a LinkedIn/Facebook page and try again.");
-      finish();
-      return;
-    }
-    if (harvest.error) {
-      showStatus(harvest.error);
-      finish();
-      return;
-    }
-    const platform = harvest.platform || search.platform;
-    showStatus(`Found ${harvest.posts.length} posts — sending…`);
-    chrome.runtime.sendMessage(
-      { type: "SEND_CAPTURE", missionId, platform, context: harvest.context, posts: harvest.posts },
-      (res) => {
-        finish();
-        if (!res || res.error) { showStatus(res?.error || "Send failed."); return; }
-        showStatus(`Done: ${res.stored} stored, ${res.skipped} skipped.`);
-        if (res.stored > 0) {
-          maybeFirstLeadConfetti();
-          showReview(salesUrl, res.stored);
-        }
-      },
-    );
-  });
+    // captureFromTab scrapes the tab, upserts locally, syncs to connected CRMs,
+    // and fires the first-lead confetti + "saved" toast (via the passed helpers).
+    const lead = await captureFromTab(tab.id, { toast, showView });
+
+    const name = lead?.name || "lead";
+    showStatus(`Captured ${name} — synced to your connected CRM.`);
+    pushStatus(`Captured ${name}.`);
+    showReview(1);
+    await renderRecent();
+  } catch (e) {
+    const msg =
+      e?.message === "no_person"
+        ? "No lead found on this page — open a LinkedIn/Facebook profile or post, then try again."
+        : e?.message === "not_connected"
+          ? "Connect HubSpot or Salesforce in Settings first to capture leads."
+          : e?.message === "no_tab"
+            ? "No active tab to capture."
+            : "Couldn't capture this page — reload it and try again.";
+    showStatus(msg);
+    pushStatus(msg);
+  } finally {
+    clearBusy(els.capture);
+    if (!runActive) updateRunLabel();
+  }
 }
 
 // ---------------------------------------------------------------------------
-// onRun — RUN_AUTONOMOUS the extension search
-// (Ported verbatim from popup-original.js $("run").click handler)
+// Flow 2 — Target run: navigate + scrape each target, captureLead every post
 // ---------------------------------------------------------------------------
 
 async function onRun() {
+  if (runActive) return;
   hideReview();
-  const search = await resolveSearch();
-  if (!search) return;
+  showStatus("");
 
-  // Persist real search id top-level so the Leads view can read it
-  chrome.storage.local.set({ selectedSearchId: search.id });
+  const keywords = splitComma(els.keywords?.value || "");
+  const targetUrls = getTargetUrls();
+  const urls = buildTargetUrls({ platform: currentPlatform, keywords, targetUrls });
 
-  if (search.channel === "search") {
-    // Public search: server-run — creation already triggered the run.
-    showStatus("Search running on SalesOS — leads will appear shortly.");
+  if (!urls.length) {
+    const m =
+      currentPlatform === "public"
+        ? "Public search runs server-side — pick LinkedIn or Facebook to harvest locally."
+        : "Add keywords, or Facebook group/search URLs, to build a target list.";
+    showStatus(m);
+    shake(els.keywords);
     return;
   }
 
+  const connected = await connectedProviders();
+  if (!connected.length) {
+    showStatus("Connect HubSpot or Salesforce in Settings first to store captured leads.");
+    showReconnect("Connect a CRM to store captured leads");
+    showView("settings");
+    return;
+  }
+
+  await runTargets(urls, currentPlatform, connected);
+}
+
+async function connectedProviders() {
+  const out = [];
+  if (await hubspot.isConnected()) out.push("HubSpot");
+  if (await salesforce.isConnected()) out.push("Salesforce");
+  return out;
+}
+
+// Map one harvested post → a person record (reuses capture-crm's mapper), tagging
+// the local source so the Recent list can group captures by run.
+function personFromPost(post, platform) {
+  return {
+    ...personFromContext({ author: post.author, headline: post.authorHeadline, url: post.url }),
+    source: `harvest:${platform}`,
+  };
+}
+
+async function runTargets(urls, platform, connected) {
+  runCancel = false;
+  paused = false;
   statusHistory = [];
   renderStatusHistory();
-
-  await chrome.storage.local.set({ runStatus: { text: "Starting autonomous run…", done: false }, runCancel: false });
   setRunActive(true);
-  startPoller();
+  setCrmSync(connected);
+  pushStatus(`Starting harvest across ${urls.length} target${urls.length === 1 ? "" : "s"}…`);
 
-  chrome.runtime.sendMessage({ type: "RUN_AUTONOMOUS", search }, (ack) => {
-    void chrome.runtime.lastError;
-    if (!ack || ack.error) {
-      setRunText(ack?.error || "Could not start.");
-      setRunActive(false);
+  let stored = 0;
+  const total = urls.length;
+  let tab = null;
+
+  try {
+    tab = await chrome.tabs.create({ url: "about:blank", active: false });
+
+    for (let i = 0; i < total; i++) {
+      if (runCancel) break;
+      while (paused && !runCancel) await sleep(400);
+      if (runCancel) break;
+
+      setProgress(Math.round((i / total) * 100));
+      setRunText(`Target ${i + 1}/${total}…`);
+      pushStatus(`Target ${i + 1}/${total}: opening page…`);
+
+      await navigateAndWait(tab.id, urls[i]);
+      await sleep(rand(2500, 5000)); // let the feed settle before scraping
+      if (runCancel) break;
+
+      const harvest = await harvestTab(tab.id);
+      const posts = harvest.posts || [];
+      const plat = harvest.platform || platform;
+      pushStatus(`Target ${i + 1}/${total}: found ${posts.length} post${posts.length === 1 ? "" : "s"}.`);
+
+      for (const post of posts) {
+        if (runCancel) break;
+        while (paused && !runCancel) await sleep(400);
+        if (runCancel) break;
+        const person = personFromPost(post, plat);
+        if (!person.name) continue;
+        try {
+          await captureLead(person, { showView }); // no toast → suppress per-lead toasts
+          stored++;
+          setRunCount(stored);
+          setRunText(`Target ${i + 1}/${total} matched · ${stored} stored`);
+        } catch { /* per-provider errors are isolated inside captureLead; skip on hard fail */ }
+      }
+
+      setProgress(Math.round(((i + 1) / total) * 100));
+      if (i < total - 1 && !runCancel) await sleep(rand(4000, 9000)); // human-paced gap
     }
+
+    const doneText = runCancel
+      ? `Stopped — ${stored} lead${stored === 1 ? "" : "s"} stored.`
+      : `Done — ${stored} lead${stored === 1 ? "" : "s"} stored across ${total} target${total === 1 ? "" : "s"}.`;
+    setRunText(doneText, runCancel ? "err" : "done");
+    pushStatus(doneText);
+    setProgress(runCancel ? null : 100);
+  } catch (err) {
+    const m = `Run failed — ${err?.message || "unexpected error"}.`;
+    setRunText(m, "err");
+    pushStatus(m);
+    setProgress(null);
+  } finally {
+    if (tab?.id != null) { try { await chrome.tabs.remove(tab.id); } catch { /* tab may be gone */ } }
+    setRunActive(false);
+    setRunCount(stored);
+    if (stored > 0) {
+      toast(`${stored} lead${stored === 1 ? "" : "s"} captured`, "ok");
+      showReview(stored);
+    }
+    await renderRecent();
+  }
+}
+
+// Navigate a background tab to url; resolve when it finishes loading (or times out).
+function navigateAndWait(tabId, url, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    };
+    const listener = (id, info) => { if (id === tabId && info.status === "complete") finish(); };
+    chrome.tabs.onUpdated.addListener(listener);
+    chrome.tabs.update(tabId, { url }).catch(() => finish());
+    setTimeout(finish, timeoutMs);
+  });
+}
+
+// Inject the classic scraper and ask it to HARVEST posts from the tab's page.
+// This HARVEST message goes to content.js (the page's content script), NOT to the
+// removed background handler.
+async function harvestTab(tabId) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["src/content.js"] });
+  } catch { /* may already be injected */ }
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, { type: "HARVEST", opts: { maxPosts: 40, maxScrolls: 12 } }, (res) => {
+      if (chrome.runtime.lastError || !res || res.error) return resolve({ posts: [], platform: null });
+      resolve(res);
+    });
   });
 }
 
 // ---------------------------------------------------------------------------
-// onStop — cancel the autonomous run
-// (Ported verbatim from popup-original.js $("stop").click handler)
+// Run control (Pause/Resume/Stop)
 // ---------------------------------------------------------------------------
 
-async function onStop() {
-  await chrome.storage.local.set({ runCancel: true });
+function onPause() {
+  if (!runActive) return;
+  paused = !paused;
+  setPauseLabel(paused);
+  setRunText(paused ? "Paused" : "Resuming…");
+}
+
+function onStop() {
+  runCancel = true;
+  paused = false;
   if (els?.stop) els.stop.disabled = true;
-  setRunText("Stopping after this page…");
+  if (els?.pause) els.pause.disabled = true;
+  setRunText("Stopping after this target…");
 }
 
-// ---------------------------------------------------------------------------
-// Progress bar + status poller
-// (Ported from popup-original.js startPoller/applyRunStatus; elevated with bar)
-// ---------------------------------------------------------------------------
-
-/**
- * Parse "Target X/Y" from the runStatus text to derive a progress percentage.
- * Returns a number 0–100 or null if not parseable.
- */
-function parseProgress(text) {
-  if (!text) return null;
-  const m = text.match(/Target\s+(\d+)\s*\/\s*(\d+)/i);
-  if (!m) return null;
-  const x = parseInt(m[1], 10);
-  const y = parseInt(m[2], 10);
-  if (!y) return null;
-  return Math.min(100, Math.round((x / y) * 100));
-}
-
-function applyRunStatus(rs) {
+function setRunActive(active) {
+  runActive = active;
   if (!els) return;
-  if (!rs?.text) {
-    setRunText("");
-    setProgress(null);
-    return;
-  }
-
-  setRunText(rs.text, rs.done ? (rs.error || rs.stopped ? "err" : "done") : "");
-
-  // Progress bar
-  if (!rs.done) {
-    const pct = parseProgress(rs.text);
-    setProgress(pct);
-  }
-
-  // Stored count badge
-  if (els.runCount) {
-    els.runCount.textContent = rs.stored > 0 ? `${rs.stored} stored` : "";
-  }
-
-  // Append to status history if not already the last entry
-  if (rs.text && !rs.done) {
-    const last = statusHistory[statusHistory.length - 1];
-    if (last !== rs.text) {
-      statusHistory.push(rs.text);
-      if (statusHistory.length > 20) statusHistory.shift();
-      renderStatusHistory();
-    }
+  if (active) {
+    setBusy(els.run, "Harvesting…");
+    // Neutralize the run button's accent so the accent is carried only by the
+    // progress bar during a run (two-spot accent rule).
+    els.run.classList.remove("btn-accent");
+    els.capture.disabled = true;
+    els.pause.style.display = "";
+    els.pause.disabled = false;
+    setPauseLabel(false);
+    els.stop.style.display = "";
+    els.stop.disabled = false;
+    els.progressShell.style.display = "";
+    setProgress(null); // indeterminate until first target
+    els.progressBar.style.opacity = "0.4";
+  } else {
+    clearBusy(els.run);
+    els.capture.disabled = false;
+    els.pause.style.display = "none";
+    els.stop.style.display = "none";
+    paused = false;
+    updateRunLabel();
   }
 }
+
+function setPauseLabel(isPaused) {
+  if (!els?.pause) return;
+  const pauseSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>`;
+  const playSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>`;
+  els.pause.innerHTML = isPaused ? `${playSvg} Resume` : `${pauseSvg} Pause`;
+}
+
+// ---------------------------------------------------------------------------
+// Progress strip helpers
+// ---------------------------------------------------------------------------
 
 function setRunText(text, modifier = "") {
   if (!els) return;
@@ -772,12 +618,39 @@ function setProgress(pct) {
   }
 }
 
+function setRunCount(stored) {
+  if (els?.runCount) els.runCount.textContent = stored > 0 ? `${stored} stored` : "";
+}
+
+function setCrmSync(connected) {
+  if (!els?.crmSync) return;
+  if (!connected?.length) { els.crmSync.style.display = "none"; return; }
+  // Brand dot: prefer HubSpot when both are connected (matches the leads badge rule).
+  const dot = connected.includes("HubSpot") ? "#FF7A59" : "#00A1E0";
+  els.crmSync.innerHTML = "";
+  const d = document.createElement("span");
+  d.className = "hv-crm-dot";
+  d.style.background = dot;
+  const t = document.createElement("span");
+  t.textContent = `Syncing to ${connected.join(" + ")} in real time`;
+  els.crmSync.append(d, t);
+  els.crmSync.style.display = "";
+}
+
+function pushStatus(text) {
+  if (!text) return;
+  const last = statusHistory[statusHistory.length - 1];
+  if (last === text) return;
+  statusHistory.push(text);
+  if (statusHistory.length > 20) statusHistory.shift();
+  renderStatusHistory();
+}
+
 function renderStatusHistory() {
   if (!els?.statusHistory) return;
   els.statusHistory.innerHTML = "";
-  // Show last 5 entries (oldest at top, most recent at bottom)
-  const recent = statusHistory.slice(-5);
-  for (const t of recent) {
+  // Show last 5 entries (oldest at top, most recent at bottom).
+  for (const t of statusHistory.slice(-5)) {
     const row = document.createElement("div");
     row.className = "hv-history-row";
     row.textContent = t;
@@ -785,56 +658,90 @@ function renderStatusHistory() {
   }
 }
 
-function startPoller() {
-  if (pollId) clearInterval(pollId);
-  pollId = setInterval(async () => {
-    const { runStatus } = await chrome.storage.local.get("runStatus");
-    applyRunStatus(runStatus);
-    if (runStatus?.done) {
-      clearInterval(pollId);
-      pollId = null;
-      setRunActive(false);
-      if (runStatus.stopped || runStatus.error) {
-        setProgress(null);
-      } else {
-        setProgress(100);
-      }
-      if (runStatus.stored > 0) {
-        const { salesUrl } = await getCfg();
-        await maybeFirstLeadConfetti();
-        toast(`${runStatus.stored} lead${runStatus.stored === 1 ? "" : "s"} captured`, "ok");
-        showReview(salesUrl, runStatus.stored);
-      }
-    }
-  }, 1000);
+// ---------------------------------------------------------------------------
+// Recent captured batches (from the local lead store)
+// ---------------------------------------------------------------------------
+
+async function renderRecent() {
+  if (!els?.recent) return;
+  const leads = await leadstore.all();
+  if (!leads.length) {
+    els.recentSection.style.display = "none";
+    return;
+  }
+  els.recentSection.style.display = "";
+
+  // Group by source + capture day.
+  const groups = new Map();
+  for (const l of leads) {
+    const src = l.source || "capture";
+    const key = `${src}|${dayKey(l.capturedAt)}`;
+    let g = groups.get(key);
+    if (!g) { g = { src, count: 0, latest: 0 }; groups.set(key, g); }
+    g.count++;
+    if ((l.capturedAt || 0) > g.latest) g.latest = l.capturedAt || 0;
+  }
+
+  const ordered = [...groups.values()].sort((a, b) => b.latest - a.latest).slice(0, 6);
+  els.recent.innerHTML = "";
+  for (const g of ordered) els.recent.appendChild(buildRecentRow(g));
 }
 
-// ---------------------------------------------------------------------------
-// Run busy state helpers
-// ---------------------------------------------------------------------------
+function buildRecentRow(g) {
+  const platform = sourcePlatform(g.src);
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "hv-recent-row";
+  row.innerHTML = `
+    ${platformIcon(platform)}
+    <span class="hv-recent-main">
+      <span class="hv-recent-name"></span>
+      <span class="hv-recent-meta"></span>
+    </span>
+    <span class="hv-recent-done">Done</span>
+  `;
+  row.querySelector(".hv-recent-name").textContent = sourceLabel(g.src);
+  row.querySelector(".hv-recent-meta").textContent =
+    `${g.count} lead${g.count === 1 ? "" : "s"} · ${relativeDay(g.latest)}`;
+  row.addEventListener("click", () => showView("leads"));
+  return row;
+}
 
-function setRunActive(active) {
-  runActive = active;
-  if (!els) return;
-  if (active) {
-    setBusy(els.run, "Running…");
-    // Neutralize the disabled Run button so the accent is carried only by the
-    // rail border + progress bar during a run (no triple-yellow surfaces).
-    els.run.classList.remove("btn-accent");
-    els.harvest.disabled = true;
-    els.stop.style.display = "";
-    els.stop.disabled = false;
-    els.progressShell.style.display = "";
-    setProgress(null); // indeterminate until first "Target X/Y"
-    els.progressBar.style.opacity = "0.4";
-  } else {
-    clearBusy(els.run);
-    els.run.classList.add("btn-accent");
-    els.harvest.disabled = false;
-    els.stop.style.display = "none";
-    els.stop.disabled = false;
-    updateRunLabel();
+function sourcePlatform(src) {
+  if (/linkedin/i.test(src)) return "linkedin";
+  if (/facebook/i.test(src)) return "facebook";
+  return "public";
+}
+
+function sourceLabel(src) {
+  if (/linkedin/i.test(src)) return "LinkedIn harvest";
+  if (/facebook/i.test(src)) return "Facebook harvest";
+  if (src === "capture") return "Page captures";
+  return "Harvest";
+}
+
+function dayKey(ts) {
+  const d = new Date(ts || Date.now());
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function relativeDay(ts) {
+  if (!ts) return "recently";
+  const startOfDay = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((startOfDay(new Date()) - startOfDay(new Date(ts))) / 86400000);
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  return `${days}d ago`;
+}
+
+function platformIcon(platform) {
+  if (platform === "linkedin") {
+    return `<svg class="hv-card-icon" width="14" height="14" viewBox="0 0 24 24" fill="#0A66C2" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 01-2.063-2.065 2.064 2.064 0 112.063 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg>`;
   }
+  if (platform === "facebook") {
+    return `<svg class="hv-card-icon" width="14" height="14" viewBox="0 0 24 24" fill="#0866FF" aria-hidden="true"><path d="M9.101 23.691v-7.98H6.627v-3.667h2.474v-1.58c0-4.085 1.848-5.978 5.858-5.978.401 0 .955.042 1.468.103a8.68 8.68 0 0 1 1.141.195v3.325a8.623 8.623 0 0 0-.653-.036 26.805 26.805 0 0 0-.733-.009c-.707 0-1.259.096-1.675.309a1.686 1.686 0 0 0-.679.622c-.258.42-.374.995-.374 1.752v1.297h3.919l-.386 2.103-.287 1.564h-3.246v8.245C19.396 23.238 24 18.179 24 12.044c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.628 3.874 10.35 9.101 11.647Z"/></svg>`;
+  }
+  return `<svg class="hv-card-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -847,10 +754,9 @@ function showStatus(msg) {
   els.statusEl.style.display = msg ? "" : "none";
 }
 
-function showReview(salesUrl, count) {
-  if (!salesUrl || !count || !els?.reviewLink) return;
-  els.reviewLink.href = `${salesUrl}/missions`;
-  els.reviewLink.textContent = `Review ${count} new ${count === 1 ? "lead" : "leads"} in SalesOS →`;
+function showReview(count) {
+  if (!els?.reviewLink || !count) return;
+  els.reviewLink.textContent = `Review ${count} new ${count === 1 ? "lead" : "leads"} in Leads →`;
   els.reviewLink.style.display = "";
 }
 
@@ -858,21 +764,8 @@ function hideReview() {
   if (els?.reviewLink) els.reviewLink.style.display = "none";
 }
 
-/**
- * Fire first-lead confetti + toast exactly once (guarded by chrome.storage flag).
- * Checks the `confettiShown` flag; if not set, fires burst() + "🎉 First lead captured!"
- * toast and sets the flag so it never repeats.
- */
-async function maybeFirstLeadConfetti() {
-  const { confettiShown } = await chrome.storage.local.get("confettiShown");
-  if (confettiShown) return;
-  await chrome.storage.local.set({ confettiShown: true });
-  burst();
-  toast("🎉 First lead captured!", "ok");
-}
-
 // ---------------------------------------------------------------------------
-// Busy / shake helpers (ported from popup-original.js)
+// Busy / shake helpers
 // ---------------------------------------------------------------------------
 
 function setBusy(btn, label) {
@@ -925,7 +818,6 @@ function injectStyles() {
     }
 
     /* ---- Section labels ---- */
-    .hv-section {}
     .hv-section-label {
       font-size: 10.5px;
       font-weight: 700;
@@ -935,67 +827,7 @@ function injectStyles() {
       margin-bottom: 8px;
     }
 
-    /* ---- Search cards ---- */
-    .hv-search-cards {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .hv-search-card {
-      display: flex;
-      align-items: center;
-      gap: 9px;
-      width: 100%;
-      padding: 10px 12px;
-      border-radius: var(--radius-input);
-      border: 1px solid var(--color-border);
-      background: var(--color-surface);
-      color: var(--color-ink);
-      font-family: inherit;
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-      text-align: left;
-      transition: background var(--motion-fast), border-color var(--motion-fast), box-shadow var(--motion-fast);
-    }
-    .hv-search-card:hover {
-      background: var(--color-surface-2);
-      border-color: var(--color-border-bright);
-    }
-    .hv-search-card--active {
-      border-color: var(--color-ink);
-      background: var(--color-surface-2);
-      box-shadow: 0 0 0 2px rgba(19, 14, 48, 0.08);
-    }
-    .hv-card-label {
-      flex: 1;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    .hv-card-icon { flex-shrink: 0; }
-    .hv-card-new-icon {
-      font-size: 16px;
-      font-weight: 400;
-      color: var(--color-ink-faint);
-      flex-shrink: 0;
-      line-height: 1;
-    }
-    .hv-card-loading, .hv-card-error {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      padding: 10px 12px;
-      border-radius: var(--radius-input);
-      font-size: 13px;
-      color: var(--color-ink-faint);
-      background: var(--color-surface-2);
-      border: 1px dashed var(--color-border);
-    }
-    .hv-card-error { color: var(--color-danger); }
-
-    /* ---- New-search form ---- */
+    /* ---- New-search composer ---- */
     .hv-new-form {
       display: flex;
       flex-direction: column;
@@ -1123,12 +955,60 @@ function injectStyles() {
     }
     .hv-review-link {
       display: block;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 0;
+      padding: 0;
+      cursor: pointer;
+      font-family: inherit;
       font-size: 12.5px;
       font-weight: 600;
-      color: var(--color-info);
-      text-decoration: none;
+      color: var(--color-info, var(--color-indigo));
     }
     .hv-review-link:hover { text-decoration: underline; }
+
+    /* ---- Recent list ---- */
+    .hv-recent { display: flex; flex-direction: column; gap: 6px; }
+    .hv-recent-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: var(--radius-input);
+      border: 1px solid var(--color-border);
+      background: var(--color-surface);
+      color: var(--color-ink);
+      font-family: inherit;
+      cursor: pointer;
+      text-align: left;
+      transition: background var(--motion-fast), border-color var(--motion-fast);
+    }
+    .hv-recent-row:hover {
+      background: var(--color-surface-2);
+      border-color: var(--color-border-bright);
+    }
+    .hv-card-icon { flex-shrink: 0; }
+    .hv-recent-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .hv-recent-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--color-ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .hv-recent-meta { font-size: 11px; color: var(--color-ink-faint); }
+    .hv-recent-done {
+      flex-shrink: 0;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--color-live, var(--color-green));
+      background: var(--tint-green, rgba(52,179,87,.14));
+      padding: 3px 9px;
+      border-radius: var(--radius-pill);
+    }
 
     /* ---- Progress strip (pinned bottom) ---- */
     .hv-progress-shell {
@@ -1159,12 +1039,12 @@ function injectStyles() {
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: var(--color-live);
+      background: var(--color-live, var(--color-green));
       flex-shrink: 0;
       animation: hv-pulse 1.4s ease-in-out infinite;
     }
-    .hv-run-dot.done { background: var(--color-live); animation: none; }
-    .hv-run-dot.err { background: var(--color-danger); animation: none; }
+    .hv-run-dot.done { background: var(--color-live, var(--color-green)); animation: none; }
+    .hv-run-dot.err { background: var(--color-danger, var(--color-red)); animation: none; }
     @keyframes hv-pulse {
       0%, 100% { opacity: 1; }
       50% { opacity: 0.3; }
@@ -1182,7 +1062,21 @@ function injectStyles() {
     .hv-run-count {
       font-size: 11px;
       font-weight: 600;
-      color: var(--color-live);
+      color: var(--color-live, var(--color-green));
+      flex-shrink: 0;
+    }
+    .hv-crm-sync {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--color-ink-dim);
+    }
+    .hv-crm-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
       flex-shrink: 0;
     }
     .hv-status-history {
