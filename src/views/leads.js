@@ -36,7 +36,7 @@
 // Conforms to view contract: export mount(rootEl) + onShow().
 // ============================================================================
 
-import { toast, showReconnect, showView } from "../panel.js";
+import { toast, showView, handleReconnect } from "../panel.js";
 import * as leadstore from "../lib/leadstore.js";
 import * as hubspot from "../lib/hubspot.js";
 import * as salesforce from "../lib/salesforce.js";
@@ -469,7 +469,7 @@ async function retrySync(lead, provider) {
       toast(`Synced to ${label}`, "ok");
     }
   } catch (e) {
-    if (e.reconnect) showReconnect(`${label} session expired — reconnect`);
+    if (e.reconnect) handleReconnect(e.reconnect);
     await leadstore.setSync(lead.id, provider, { state: "failed", error: String(e.message || e) });
     toast(`${label} sync failed again`, "danger");
   } finally {

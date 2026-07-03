@@ -22,7 +22,7 @@
 // backend-config helper.
 // ============================================================================
 
-import { toast, showReconnect, showView } from "../panel.js";
+import { toast, showReconnect, showView, handleReconnect } from "../panel.js";
 import { captureFromTab, captureLead, personFromContext } from "../lib/capture-crm.js";
 import { buildTargetUrls } from "../lib/targets.js";
 import * as hubspot from "../lib/hubspot.js";
@@ -361,7 +361,7 @@ async function onCapture() {
 
     // captureFromTab scrapes the tab, upserts locally, syncs to connected CRMs,
     // and fires the first-lead confetti + "saved" toast (via the passed helpers).
-    const lead = await captureFromTab(tab.id, { toast, showView });
+    const lead = await captureFromTab(tab.id, { toast, showView, onReconnect: handleReconnect });
 
     const name = lead?.name || "lead";
     showStatus(`Captured ${name} — synced to your connected CRM.`);
@@ -476,7 +476,7 @@ async function runTargets(urls, platform, connected) {
         const person = personFromPost(post, plat);
         if (!person.name) continue;
         try {
-          await captureLead(person, { showView }); // no toast → suppress per-lead toasts
+          await captureLead(person, { showView, onReconnect: handleReconnect }); // no toast → suppress per-lead toasts
           stored++;
           setRunCount(stored);
           setRunText(`Target ${i + 1}/${total} matched · ${stored} stored`);

@@ -102,6 +102,14 @@ export function hideReconnect() {
   $("reconnect")?.classList.remove("show");
 }
 
+/** Centralized session-expired handler: red dot + reconnect banner (routes to
+ *  Settings via #reconnectBtn). provider: "hubspot" | "salesforce". */
+export function handleReconnect(provider) {
+  const label = provider === "hubspot" ? "HubSpot" : provider === "salesforce" ? "Salesforce" : "CRM";
+  setConn("err", "Not connected");            // red, non-pulsing dot
+  showReconnect(`${label} session expired — reconnect`);
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------

@@ -16,7 +16,7 @@
 //   Thread history persists to chrome.storage.local[STORAGE.chatThread].
 // ============================================================================
 
-import { toast, showView } from "../panel.js";
+import { toast, showView, handleReconnect } from "../panel.js";
 import { streamChat, GeminiError } from "../lib/gemini.js";
 import { captureFromTab } from "../lib/capture-crm.js";
 import { STORAGE, geminiModel } from "../lib/config.js";
@@ -934,7 +934,7 @@ async function runAddLead(c) {
       toast("Open a profile or post to capture a lead", "warn");
       return;
     }
-    const lead = await captureFromTab(tab.id, { toast, showView });
+    const lead = await captureFromTab(tab.id, { toast, showView, onReconnect: handleReconnect });
     const cardMsg = { role: "assistant", content: "", card: { kind: "lead", lead } };
     messages.push(cardMsg);
     els.thread.appendChild(bubbleFor(cardMsg));

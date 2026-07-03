@@ -1,10 +1,8 @@
 // ============================================================================
-// Apex Sales — Settings view
-// Integrations (HubSpot + Salesforce connect cards), the Gemini API key, and
-// an Advanced section (Salesforce sandbox toggle + proxy origin override).
+// Apex Sales — Settings view: HubSpot + Salesforce connect cards, the Gemini
+// API key, and Advanced options.
 //
-// The extension no longer talks to a SalesOS backend (salesUrl/ingestKey) —
-// leads are written straight to HubSpot/Salesforce via OAuth, and Gemini
+// Leads are written straight to HubSpot/Salesforce via OAuth, and Gemini
 // powers chat/summaries/scoring directly. See src/lib/config.js OPEN ITEMs
 // (proxy Worker origin, HubSpot client id, Salesforce consumer key).
 //

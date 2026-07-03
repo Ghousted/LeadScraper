@@ -62,9 +62,10 @@ export async function captureFromTab(tabId, opts) {
  * Dedups against the CRM first (→ "duplicate"); otherwise creates (→ "synced").
  * Any error is isolated here: it records { state: "failed" } and does NOT propagate,
  * so the sibling provider and the local save are unaffected. On a session-expiry
- * error (e.reconnect) it also surfaces a reconnect toast.
+ * error (e.reconnect) it also surfaces a reconnect toast and signals onReconnect
+ * so the caller can drive the centralized reconnect banner (see panel.js).
  */
-async function syncProvider(name, api, lead, toastFn) {
+async function syncProvider(name, api, lead, toastFn, onReconnect) {
   if (!(await api.isConnected())) return;
   await leadstore.setSync(lead.id, name, { state: "pending" });
   try {
@@ -80,7 +81,10 @@ async function syncProvider(name, api, lead, toastFn) {
       name === "hubspot" ? await api.createContact(lead) : await api.createLead(lead);
     await leadstore.setSync(lead.id, name, { state: "synced", id: created.id, url: created.url });
   } catch (e) {
-    if (e.reconnect) toastFn?.(`${name} session expired — reconnect`, "warn");
+    if (e?.reconnect) {
+      toastFn?.(`${name} session expired — reconnect`, "warn");
+      onReconnect?.(e.reconnect);
+    }
     await leadstore.setSync(lead.id, name, { state: "failed", error: String(e.message || e) });
   }
 }
@@ -103,7 +107,7 @@ async function firstLeadConfetti(lead, toast) {
  * this lead.id is canonical), sync to both providers in parallel (each isolated), then
  * fire feedback. Returns the stored lead (with syncStatus filled in).
  */
-export async function captureLead(person, { toast, showView } = {}) {
+export async function captureLead(person, { toast, showView, onReconnect } = {}) {
   const anyConnected = (await hubspot.isConnected()) || (await salesforce.isConnected());
   if (!anyConnected) {
     toast?.("Connect HubSpot or Salesforce first", "warn");
@@ -119,8 +123,8 @@ export async function captureLead(person, { toast, showView } = {}) {
   };
   await leadstore.upsert(lead); // dedups locally; corrects lead.id in place on a match
   await Promise.all([
-    syncProvider("hubspot", hubspot, lead, toast),
-    syncProvider("salesforce", salesforce, lead, toast),
+    syncProvider("hubspot", hubspot, lead, toast, onReconnect),
+    syncProvider("salesforce", salesforce, lead, toast, onReconnect),
   ]);
   await firstLeadConfetti(lead, toast);
   return leadstore.byId(lead.id);
