@@ -24,10 +24,16 @@ export default {
         refresh_token: body.refresh_token });
     } else return json({ error: "not_found" }, 404, cors);
 
-    const r = await fetch(HUBSPOT_TOKEN_URL, { method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
-    const data = await r.json().catch(() => ({ error: "upstream_parse" }));
-    return json(data, r.ok ? 200 : r.status, cors); // 4xx passthrough; never log `data` (tokens)
+    let data, status;
+    try {
+      const r = await fetch(HUBSPOT_TOKEN_URL, { method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
+      data = await r.json().catch(() => ({ error: "upstream_parse" }));
+      status = r.ok ? 200 : r.status; // 4xx passthrough; never log `data` (tokens)
+    } catch {
+      return json({ error: "upstream_unreachable" }, 502, cors); // network/DNS fail → CORS'd error, not opaque
+    }
+    return json(data, status, cors);
   },
 };
 
