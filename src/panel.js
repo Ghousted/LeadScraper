@@ -12,8 +12,8 @@
 //   every time the view is shown (including that first time).
 //
 // SHARED HELPERS (imported by views from "./panel.js"):
-//   getCfg()               -> Promise<{ salesUrl, ingestKey }>
-//                             salesUrl has any trailing slash trimmed.
+//   refreshConn()           -> Promise<void>  re-derives the header dot from
+//                              the two CRM providers (HubSpot / Salesforce).
 //   setConn(state, label?) -> void   state: "ok" | "err" | "" (checking)
 //   toast(msg, tone?)      -> void   tone: "ok"|"warn"|"danger"|"info"
 //   showReconnect(msg?)    -> void   slides in the banner; button → settings
@@ -25,6 +25,9 @@ import * as chatView from "./views/chat.js";
 import * as harvestView from "./views/harvest.js";
 import * as leadsView from "./views/leads.js";
 import * as settingsView from "./views/settings.js";
+import * as hubspot from "./lib/hubspot.js";
+import * as salesforce from "./lib/salesforce.js";
+import { STORAGE } from "./lib/config.js";
 
 // View registry — keys MUST match the rail buttons' data-view values.
 const views = {
@@ -43,18 +46,6 @@ const $ = (id) => document.getElementById(id);
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/** Read backend config from storage. salesUrl has any trailing slash trimmed. */
-export async function getCfg() {
-  const { salesUrl, ingestKey } = await chrome.storage.local.get([
-    "salesUrl",
-    "ingestKey",
-  ]);
-  return {
-    salesUrl: (salesUrl || "").replace(/\/$/, ""),
-    ingestKey: ingestKey || "",
-  };
-}
-
 /** Update the header connection dot. state: "ok" | "err" | "" (checking). */
 export function setConn(state, label) {
   const el = $("conn");
@@ -68,6 +59,13 @@ export function setConn(state, label) {
         : state === "err"
           ? "Not configured"
           : "Checking…";
+}
+
+/** Re-derive the header connection dot from the two CRM providers. Green
+ *  pulsing dot ("ok") when EITHER HubSpot or Salesforce is connected. */
+export async function refreshConn() {
+  const connected = (await hubspot.isConnected()) || (await salesforce.isConnected());
+  setConn(connected ? "ok" : "err", connected ? "Connected" : "Not connected");
 }
 
 /** Show a transient toast. tone: "ok" | "warn" | "danger" | "info". */
@@ -87,14 +85,15 @@ export function toast(msg, tone) {
   }, 3200);
 }
 
-/** Slide the reconnect banner in. Its button jumps to the Settings view. */
+/** Slide the reconnect banner in. Its button jumps to the Settings view.
+ *  msg defaults to session language, e.g. pass "HubSpot session expired —
+ *  reconnect" / "Salesforce session expired — reconnect" (Task 17 fires this
+ *  from refresh failures). */
 export function showReconnect(msg) {
   const banner = $("reconnect");
   if (!banner) return;
-  if (msg) {
-    const m = banner.querySelector(".reconnect-msg");
-    if (m) m.textContent = msg;
-  }
+  const m = banner.querySelector(".reconnect-msg");
+  if (m) m.textContent = msg || "Session expired — reconnect";
   banner.classList.add("show");
 }
 
@@ -201,22 +200,19 @@ async function init() {
     showView("settings");
   });
 
-  // Connection dot from config.
-  const cfg = await getCfg();
-  setConn(cfg.salesUrl && cfg.ingestKey ? "ok" : "err");
+  // Connection dot from the two CRM providers.
+  await refreshConn();
 
   // Restore the last active view (default = chat).
   const stored = await chrome.storage.local.get(VIEW_KEY);
   showView(stored[VIEW_KEY] || DEFAULT_VIEW);
 }
 
-// Re-check the connection dot whenever config changes in storage.
+// Re-check the connection dot whenever either provider's session changes.
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
-  if ("salesUrl" in changes || "ingestKey" in changes) {
-    getCfg().then((cfg) =>
-      setConn(cfg.salesUrl && cfg.ingestKey ? "ok" : "err"),
-    );
+  if (STORAGE.hubspot in changes || STORAGE.salesforce in changes) {
+    refreshConn();
   }
 });
 
