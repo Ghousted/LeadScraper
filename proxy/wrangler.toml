@@ -1,0 +1,8 @@
+name = "apex-proxy"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+
+[vars]
+ALLOWED_ORIGIN = "chrome-extension://OPEN_ITEM_4_EXT_ID" # OPEN ITEM 4 — prod+dev ext ids, comma-separated
+HUBSPOT_CLIENT_ID = "OPEN_ITEM_2_HUBSPOT_CLIENT_ID"      # OPEN ITEM 2 (public)
+# HUBSPOT_CLIENT_SECRET is a FLAGGED SECRET — set via: wrangler secret put HUBSPOT_CLIENT_SECRET (OPEN ITEM 2)
