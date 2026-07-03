@@ -28,6 +28,7 @@ import * as settingsView from "./views/settings.js";
 import * as hubspot from "./lib/hubspot.js";
 import * as salesforce from "./lib/salesforce.js";
 import { STORAGE } from "./lib/config.js";
+import { applyTheme } from "./lib/theme.js";
 
 // View registry — keys MUST match the rail buttons' data-view values.
 const views = {
@@ -177,6 +178,10 @@ export function showView(name) {
 // ---------------------------------------------------------------------------
 
 async function init() {
+  // Resolve + stamp data-theme before anything else — HTML defaults to
+  // light, so this must run early to avoid a flash of the wrong theme.
+  applyTheme();
+
   // Rail wiring: click + full tablist keyboard model (roving tabindex, arrows,
   // Home/End). Each tab gets an id and aria-controls to its tabpanel.
   const railItems = [...document.querySelectorAll(".rail-item")];

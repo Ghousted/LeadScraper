@@ -4,8 +4,11 @@
 
 import * as hubspot from "./lib/hubspot.js";
 import * as salesforce from "./lib/salesforce.js";
+import { applyTheme } from "./lib/theme.js";
 
 const $ = (id) => document.getElementById(id);
+
+applyTheme();
 
 // --- Two connection dots: green when the provider's OAuth token is present ---
 function paint(el, ok, name) {

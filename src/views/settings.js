@@ -33,6 +33,7 @@ import { toast, setConn, showView } from "../panel.js";
 import * as hubspot from "../lib/hubspot.js";
 import * as salesforce from "../lib/salesforce.js";
 import { STORAGE, proxyOrigin } from "../lib/config.js";
+import { getThemePref, setThemePref } from "../lib/theme.js";
 
 // ---------------------------------------------------------------------------
 // State
@@ -136,6 +137,28 @@ export function mount(rootEl) {
 
         <div class="sv-divider"></div>
 
+        <div class="sv-section">
+          <h2 class="sv-heading">Appearance</h2>
+          <p class="sv-desc">Choose how Apex looks. Auto follows your system setting.</p>
+
+          <div class="sv-theme-group" role="radiogroup" aria-label="Theme">
+            <label class="sv-theme-opt">
+              <input type="radio" name="svTheme" value="auto" />
+              <span class="sv-theme-btn">Auto</span>
+            </label>
+            <label class="sv-theme-opt">
+              <input type="radio" name="svTheme" value="light" />
+              <span class="sv-theme-btn">Light</span>
+            </label>
+            <label class="sv-theme-opt">
+              <input type="radio" name="svTheme" value="dark" />
+              <span class="sv-theme-btn">Dark</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="sv-divider"></div>
+
         <details class="sv-advanced" id="svAdvanced">
           <summary class="sv-advanced-summary">Advanced</summary>
           <div class="sv-advanced-body">
@@ -183,6 +206,7 @@ export function mount(rootEl) {
     sandbox: rootEl.querySelector("#svSfSandbox"),
     sandboxHint: rootEl.querySelector("#svSandboxHint"),
     proxy: rootEl.querySelector("#svProxy"),
+    themeRadios: [...rootEl.querySelectorAll('input[name="svTheme"]')],
   };
 
   // --- Connect cards ---------------------------------------------------
@@ -212,6 +236,11 @@ export function mount(rootEl) {
   });
   els.openChat.addEventListener("click", () => showView("chat"));
 
+  // --- Appearance ----------------------------------------------------------
+  els.themeRadios.forEach((r) => {
+    r.addEventListener("change", () => { if (r.checked) setThemePref(r.value); });
+  });
+
   // --- Advanced ------------------------------------------------------------
   els.sandbox.addEventListener("change", handleSandboxChange);
   els.proxy.addEventListener("change", handleProxyChange);
@@ -224,10 +253,11 @@ export function mount(rootEl) {
 export async function onShow() {
   if (!els) return;
 
-  const [keyRow, settingsRow, effectiveProxy] = await Promise.all([
+  const [keyRow, settingsRow, effectiveProxy, themePref] = await Promise.all([
     chrome.storage.local.get(STORAGE.geminiKey),
     chrome.storage.local.get(STORAGE.settings),
     proxyOrigin(),
+    getThemePref(),
   ]);
 
   els.geminiKey.value = keyRow[STORAGE.geminiKey] || "";
@@ -237,6 +267,8 @@ export async function onShow() {
   els.proxy.value = settings.proxyOrigin || "";
   els.proxy.placeholder = effectiveProxy;
   hideSandboxHint();
+
+  els.themeRadios.forEach((r) => { r.checked = r.value === themePref; });
 
   hsCardCtrl?.sync();
   sfCardCtrl?.sync();
@@ -435,6 +467,27 @@ function injectStyles() {
       display:inline-block; font-family:var(--font-mono); font-size:9.5px; font-weight:600;
       letter-spacing:.03em; color:var(--color-ink-faint); background:var(--color-surface-2);
       border:1px solid var(--color-border); border-radius:4px; padding:1px 5px; vertical-align:1px;
+    }
+
+    /* Appearance segmented control (Auto/Light/Dark) */
+    .sv-theme-group {
+      display:flex; gap:3px; padding:3px; border-radius:10px;
+      background:var(--color-surface-2); border:1px solid var(--color-border);
+    }
+    .sv-theme-opt { flex:1; position:relative; display:flex; }
+    .sv-theme-opt input {
+      position:absolute; inset:0; margin:0; opacity:0; cursor:pointer;
+    }
+    .sv-theme-btn {
+      flex:1; display:flex; align-items:center; justify-content:center; height:28px;
+      border-radius:7px; font-size:11.5px; font-weight:650; color:var(--color-ink-dim);
+      cursor:pointer; transition:background var(--motion-fast), color var(--motion-fast);
+    }
+    .sv-theme-opt input:checked + .sv-theme-btn {
+      background:var(--color-surface); color:var(--color-ink); box-shadow:var(--shadow);
+    }
+    .sv-theme-opt input:focus-visible + .sv-theme-btn {
+      outline:2px solid var(--color-indigo); outline-offset:2px;
     }
 
     /* Advanced <details> */

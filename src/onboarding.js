@@ -17,6 +17,7 @@ import * as hubspot from "./lib/hubspot.js";
 import * as salesforce from "./lib/salesforce.js";
 import { streamChat } from "./lib/gemini.js";
 import { STORAGE } from "./lib/config.js";
+import { applyTheme } from "./lib/theme.js";
 
 const TOTAL = 4;
 
@@ -260,5 +261,6 @@ finishBtn.addEventListener("click", async () => {
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
+applyTheme();
 loadGeminiKey();
 goToStep(0);
