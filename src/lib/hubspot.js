@@ -54,6 +54,12 @@ function contactUrl(id, portalId) {
                   : `https://app.hubspot.com/contacts/contact/${id}`;
 }
 
+function authError(status, message) {
+  const e = new Error(message);
+  if (status === 401) e.reconnect = "hubspot"; // revoked-before-expiry → UI reconnect flow catches it
+  return e;
+}
+
 export async function searchContact({ email, name }) {
   const token = await withToken(); const t = await read();
   const filters = email ? [{ propertyName: "email", operator: "EQ", value: email }]
@@ -61,7 +67,7 @@ export async function searchContact({ email, name }) {
   const r = await fetch(`${HUBSPOT.apiBase}/crm/v3/objects/contacts/search`, { method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ filterGroups: [{ filters }], properties: ["email","firstname","lastname"], limit: 1 }) });
-  if (!r.ok) throw new Error(`hubspot_search_${r.status}`);
+  if (!r.ok) throw authError(r.status, `hubspot_search_${r.status}`);
   const hit = (await r.json()).results?.[0];
   return hit ? { id: hit.id, url: contactUrl(hit.id, t?.portalId) } : null;
 }
@@ -75,6 +81,6 @@ export async function createContact(lead) {
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ properties }) });
   const data = await r.json();
-  if (!r.ok) throw new Error(data.message || `hubspot_create_${r.status}`);
+  if (!r.ok) throw authError(r.status, data.message || `hubspot_create_${r.status}`);
   return { id: data.id, url: contactUrl(data.id, t?.portalId) };
 }
