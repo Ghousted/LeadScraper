@@ -54,6 +54,7 @@ export async function upsert(lead) {
     i = list.findIndex((l) => dedupeKey(l) === key);
   }
   if (i >= 0) {
+    lead.id = list[i].id; // correct the caller's reference to the canonical id (dedup-key match)
     const merged = { ...list[i], ...lead, id: list[i].id };
     list[i] = merged;
     await chrome.storage.local.set({ [KEY]: list });
