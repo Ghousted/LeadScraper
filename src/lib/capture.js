@@ -21,7 +21,7 @@ export function normalizePost(raw) {
   return out;
 }
 
-const MAX_POSTS = 50; // matches /api/capture's server-side cap
+const MAX_POSTS = 50; // cap on posts collected per page scrape
 
 export function buildCapturePayload(missionId, platform, context, rawPosts) {
   const seen = new Set();
