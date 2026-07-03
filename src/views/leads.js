@@ -1,53 +1,81 @@
 // ============================================================================
 // Apex Sales — Leads view
-// Displays leads for the currently-selected harvest search.
+// Displays the leads captured during scraping (the local lead store), each
+// with its per-CRM (HubSpot / Salesforce) sync status.
 //
-// Data source: GET {salesUrl}/api/capture/leads?missionId=…
-//   headers: x-tarsi-key
-//   response: { leads: [{ id, name, source, fitScore, status, url, snippet, reasoning }] }
+// Data source: src/lib/leadstore.js — a thin chrome.storage.local wrapper.
+//   all()               -> Promise<Lead[]>            newest captures first
+//   byId(id)             -> Promise<Lead|null>
+//   setSync(id, provider, status) -> void              used by Retry below
+//   remove(id)           -> void                        used by Dismiss
 //
-// Session grouping: the current load is treated as "This run"; any leads
-// already in storage when the view was last loaded are "Earlier".
+// Lead shape (written by src/lib/capture-crm.js):
+//   { id, email, firstName, lastName, name, company, title, url,
+//     capturedAt, syncStatus }
+//   syncStatus = { hubspot?: {state, id, url}, salesforce?: {state, id, url} }
+//   state ∈ "pending" | "synced" | "duplicate" | "failed"
+//   A provider key is ABSENT from syncStatus when that CRM was never attempted
+//   (e.g. it wasn't connected at capture time).
 //
-// Score rings (conic-gradient from shared.css .score-ring):
-//   fitScore >= 80  → .hot  (green,  --color-live)
-//   fitScore 60-79  → warm  (accent-dim, --color-accent-dim)
-//   fitScore < 60   → cold  (ink-faint,  --color-ink-faint via .score-ring default)
+// Session grouping: the current view-open is treated as "This run"; leads
+// captured before this panel session started are "Earlier".
 //
 // Per-lead actions:
-//   [Open in SalesOS]  — chrome.tabs.create to lead.url or {salesUrl}/leads
-//   [Ask AI]           — write chatPrefill to storage, showView("chat")
-//   [Dismiss]          — add lead id to dismissedLeads set in storage
+//   [Open in HubSpot / Open in Salesforce]  — chrome.tabs.create to
+//                                              syncStatus.{provider}.url
+//   [Ask AI]     — write chatPrefill to storage, showView("chat")
+//   [Retry]      — shown on a failed provider badge; re-runs the dedup-then-
+//                  create sync for just that provider (mirrors the private
+//                  syncProvider() step inside capture-crm.js's captureLead(),
+//                  which isn't exported — this task only touches leads.js)
+//   [Dismiss]    — leadstore.remove(id): permanently removes the lead
 //
-// Hover flyout: 400ms delay shows snippet/reasoning in a small popup.
-//
-// Loading: load-once on onShow() + Refresh button + skeleton cards.
-// Auth 401/403 → showReconnect().
+// Loading: load-once on onShow() + Refresh button (1.3s skeleton state,
+// design-spec §5) + skeleton cards.
 //
 // Conforms to view contract: export mount(rootEl) + onShow().
 // ============================================================================
 
-import { getCfg, toast, showReconnect, showView } from "../panel.js";
+import { toast, showReconnect, showView } from "../panel.js";
+import * as leadstore from "../lib/leadstore.js";
+import * as hubspot from "../lib/hubspot.js";
+import * as salesforce from "../lib/salesforce.js";
+
+const PROVIDERS = ["hubspot", "salesforce"];
+const PROVIDER_LABEL = { hubspot: "HubSpot", salesforce: "Salesforce" };
+const PROVIDER_API = { hubspot, salesforce };
+
+// syncStatus.state -> .chip tone (shared.css §"Chip / pill").
+const STATE_TONE = {
+  synced: "replied", // green ✓
+  duplicate: "contacted", // amber ▲
+  failed: "failed", // red ✕
+  pending: "cold", // neutral dot
+};
+const STATE_LABEL = {
+  synced: "Synced",
+  duplicate: "In CRM",
+  failed: "Failed",
+  pending: "Pending",
+};
+
+const OPEN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="13" height="13"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>`;
+const ASK_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="13" height="13"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`;
+const DISMISS_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="13" height="13"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+const REFRESH_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="15" height="15"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"/></svg>`;
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
-/** The search id whose leads are currently shown. */
-let activeMissionId = null;
-
 /** Whether a load is in progress. */
 let loading = false;
 
-/** Set of dismissed lead ids (persisted in storage). */
-let dismissedIds = new Set();
+/** Timestamp the view was mounted this panel session; splits This run / Earlier. */
+let sessionStartedAt = null;
 
-/** ids of leads loaded in the current "this run" batch. */
-let thisRunIds = new Set();
-
-/** Timer for the hover flyout. */
-let flyoutTimer = null;
-let flyoutEl = null;
+/** True once we've rendered at least one lead this session (empty-state copy). */
+let everHadLeads = false;
 
 /** Cached element refs (populated in mount()). */
 let els = null;
@@ -58,13 +86,14 @@ let els = null;
 
 export function mount(rootEl) {
   injectStyles();
+  sessionStartedAt = Date.now();
 
   rootEl.innerHTML = `
     <div class="lv">
       <div class="lv-header">
         <span class="lv-title" id="lvTitle">Leads</span>
         <button class="btn btn-ghost lv-refresh" id="lvRefresh" title="Refresh leads" aria-label="Refresh leads" style="display:none">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="15" height="15"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"/><path d="M20.49 15a9 9 0 0 1-14.85 3.36L1 14"/></svg>
+          ${REFRESH_SVG}
           Refresh
         </button>
       </div>
@@ -79,9 +108,6 @@ export function mount(rootEl) {
   };
 
   els.refresh.addEventListener("click", () => loadLeads(true));
-
-  // Dismiss flyout on click-outside.
-  document.addEventListener("click", dismissFlyout, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -89,83 +115,32 @@ export function mount(rootEl) {
 // ---------------------------------------------------------------------------
 
 export function onShow() {
-  // Read the selected search id (harvest view persists it under "selectedSearchId").
-  chrome.storage.local.get(["selectedSearchId", "dismissedLeads"]).then(({ selectedSearchId, dismissedLeads }) => {
-    dismissedIds = new Set(Array.isArray(dismissedLeads) ? dismissedLeads : []);
-    const newId = selectedSearchId || null;
-    if (newId !== activeMissionId || !newId) {
-      activeMissionId = newId;
-      thisRunIds = new Set(); // new search — reset grouping
-    }
-    if (!activeMissionId) {
-      renderEmpty();
-      return;
-    }
-    loadLeads(false);
-  });
+  loadLeads(false);
 }
 
 // ---------------------------------------------------------------------------
 // Data loading
 // ---------------------------------------------------------------------------
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function loadLeads(isRefresh) {
   if (loading) return;
-  if (!activeMissionId) { renderEmpty(); return; }
-
   loading = true;
   if (els) {
     els.refresh.style.display = "none";
     renderSkeletons();
   }
 
-  const { salesUrl, ingestKey } = await getCfg();
-  if (!salesUrl || !ingestKey) {
-    loading = false;
-    renderEmpty("Configure your SalesOS URL and key in Settings.");
-    return;
-  }
-
-  // Re-check the active id hasn't changed while we were awaiting config.
-  const missionId = activeMissionId;
-
   try {
-    const res = await fetch(
-      `${salesUrl}/api/capture/leads?missionId=${encodeURIComponent(missionId)}`,
-      { headers: { "x-tarsi-key": ingestKey } },
-    );
-
-    if (res.status === 401 || res.status === 403) {
-      loading = false;
-      showReconnect("Reconnect to view leads");
-      renderEmpty("Auth failed — reconnect to SalesOS.");
-      return;
-    }
-    if (!res.ok) {
-      loading = false;
-      renderError(`Could not load leads (${res.status}).`);
-      return;
-    }
-
-    const data = await res.json().catch(() => ({}));
-
-    // Guard: don't render if the user switched away while fetching.
-    if (missionId !== activeMissionId) { loading = false; return; }
-
-    const leads = (data.leads || []).filter((l) => !dismissedIds.has(l.id));
-
-    // Update "this run" tracking: mark all currently-loaded ids as new
-    // only on first load (not refresh), so that re-fetches keep the grouping stable.
-    if (!isRefresh) {
-      thisRunIds = new Set(leads.map((l) => l.id));
-    } else {
-      // On refresh, any id we haven't seen before is "this run".
-      leads.forEach((l) => { if (!thisRunIds.has(l.id)) thisRunIds.add(l.id); });
-    }
-
-    renderLeads(leads, salesUrl);
+    // A manual Refresh gets a deliberate 1.3s skeleton beat (design-spec §5);
+    // the passive onShow() reload (switching back to this view) stays snappy.
+    const [leads] = await Promise.all([leadstore.all(), isRefresh ? sleep(1300) : Promise.resolve()]);
+    renderLeads(leads);
   } catch {
-    if (missionId === activeMissionId) renderError("Couldn't reach SalesOS.");
+    renderError("Couldn't load your leads.");
   } finally {
     loading = false;
     if (els) els.refresh.style.display = "";
@@ -176,11 +151,14 @@ async function loadLeads(isRefresh) {
 // Rendering
 // ---------------------------------------------------------------------------
 
-function renderEmpty(msg) {
+function renderEmpty(afterDismissAll) {
   if (!els) return;
   els.title.textContent = "Leads";
-  els.refresh.style.display = "none";
-  els.body.innerHTML = `<div class="lv-empty">${msg || "Run a harvest to see leads here"}</div>`;
+  els.refresh.style.display = "";
+  const msg = afterDismissAll
+    ? "All caught up — no leads left in this view."
+    : "No leads yet — capture one from any profile page and it'll show up here.";
+  els.body.innerHTML = `<div class="lv-empty">${msg}</div>`;
 }
 
 function renderError(msg) {
@@ -207,24 +185,26 @@ function renderSkeletons() {
   `;
 }
 
-function renderLeads(leads, salesUrl) {
+function renderLeads(leads) {
   if (!els) return;
-  els.title.textContent = `Leads · ${leads.length}`;
-  els.refresh.style.display = "";
+  const sorted = [...leads].sort((a, b) => (b.capturedAt || 0) - (a.capturedAt || 0));
 
-  if (!leads.length) {
-    els.body.innerHTML = `<div class="lv-empty">No leads yet — run a harvest to populate this search.</div>`;
+  if (!sorted.length) {
+    renderEmpty(everHadLeads);
     return;
   }
+  everHadLeads = true;
 
-  // Split into "this run" vs "earlier".
-  const thisRun = leads.filter((l) => thisRunIds.has(l.id));
-  const earlier = leads.filter((l) => !thisRunIds.has(l.id));
+  els.title.textContent = `Leads · ${sorted.length}`;
+  els.refresh.style.display = "";
+
+  const thisRun = sorted.filter((l) => sessionStartedAt != null && (l.capturedAt || 0) >= sessionStartedAt);
+  const earlier = sorted.filter((l) => !(sessionStartedAt != null && (l.capturedAt || 0) >= sessionStartedAt));
 
   const frag = document.createDocumentFragment();
 
   if (thisRun.length) {
-    frag.appendChild(buildGroup(`This run · ${thisRun.length}`, thisRun, salesUrl, true));
+    frag.appendChild(buildGroup(`This run · ${thisRun.length}`, thisRun, true));
   }
 
   if (earlier.length) {
@@ -232,7 +212,7 @@ function renderLeads(leads, salesUrl) {
     divider.className = "lv-divider";
     divider.textContent = "Earlier";
     frag.appendChild(divider);
-    frag.appendChild(buildGroup(null, earlier, salesUrl, false));
+    frag.appendChild(buildGroup(null, earlier, true));
   }
 
   els.body.innerHTML = "";
@@ -240,7 +220,7 @@ function renderLeads(leads, salesUrl) {
 }
 
 // Build a collapsible group (label=null → no toggle header, just plain list).
-function buildGroup(label, leads, salesUrl, expanded) {
+function buildGroup(label, leads, expanded) {
   const wrap = document.createElement("div");
   wrap.className = "lv-group";
 
@@ -271,164 +251,160 @@ function buildGroup(label, leads, salesUrl, expanded) {
       body.style.display = !open ? "" : "none";
     });
 
-    leads.forEach((lead) => body.appendChild(buildLeadCard(lead, salesUrl)));
+    leads.forEach((lead) => body.appendChild(buildLeadCard(lead)));
     wrap.append(hdr, body);
   } else {
-    leads.forEach((lead) => wrap.appendChild(buildLeadCard(lead, salesUrl)));
+    leads.forEach((lead) => wrap.appendChild(buildLeadCard(lead)));
   }
 
   return wrap;
 }
 
-function ringClass(score) {
-  if (score >= 80) return "hot";
-  if (score >= 60) return "warm";
-  return ""; // default (ink-faint via .score-ring base)
+/** Initials from a full name, e.g. "Jane Doe" -> "JD", "" -> "?". */
+function initialsOf(name) {
+  return (
+    (name || "?")
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((s) => s[0].toUpperCase())
+      .join("") || "?"
+  );
 }
 
-/** True when `url` is on the same origin as `base` (both must parse). */
-function sameOrigin(url, base) {
-  try {
-    return new URL(url).origin === new URL(base).origin;
-  } catch {
-    return false;
+/** Compact relative time, e.g. "now" / "12m" / "3h" / "2d". */
+function relTime(ts) {
+  if (!ts) return "";
+  const diffMin = Math.floor((Date.now() - ts) / 60000);
+  if (diffMin < 1) return "now";
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  return `${Math.floor(diffHr / 24)}d`;
+}
+
+function askAiPrefill(lead) {
+  const who = lead.name || `${lead.firstName || ""} ${lead.lastName || ""}`.trim() || "this lead";
+  const role = [lead.title, lead.company].filter(Boolean).join(" at ");
+  return `Tell me more about ${who}${role ? ` (${role})` : ""} and suggest a good way to reach out.`;
+}
+
+/** One tonal sync badge for a provider, plus a Retry affordance when failed. Null if never attempted. */
+function buildSyncBadge(lead, provider) {
+  const status = lead.syncStatus?.[provider];
+  if (!status?.state) return null;
+
+  const wrap = document.createElement("span");
+  wrap.className = "lv-badge-wrap";
+
+  const tone = STATE_TONE[status.state] || "cold";
+  const label = STATE_LABEL[status.state] || status.state;
+
+  const chip = document.createElement("span");
+  chip.className = `chip ${tone}`;
+  chip.textContent = `${PROVIDER_LABEL[provider]} · ${label}`;
+  chip.title =
+    status.state === "failed" && status.error
+      ? `${PROVIDER_LABEL[provider]}: ${label} — ${status.error}`
+      : `${PROVIDER_LABEL[provider]}: ${label}`;
+  wrap.appendChild(chip);
+
+  if (status.state === "failed") {
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "lv-retry";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => retrySync(lead, provider));
+    wrap.appendChild(retry);
   }
+
+  return wrap;
 }
 
-/** Hostname (sans www.) for a url, or "" if it doesn't parse. */
-function urlHost(url) {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return "";
-  }
-}
-
-function buildLeadCard(lead, salesUrl) {
+function buildLeadCard(lead) {
   const card = document.createElement("div");
   card.className = "lv-card card";
   card.dataset.leadId = lead.id;
 
-  // Score ring (reuses .score-ring from shared.css).
-  const initial = (lead.name || "?")[0].toUpperCase();
-  const score = lead.fitScore ?? 0;
-  const rc = ringClass(score);
-
+  // Avatar ring — the local lead store carries no fit score, so this is a
+  // plain neutral initials avatar (reuses .score-ring's circular layout only).
   const ring = document.createElement("div");
-  ring.className = `score-ring${rc ? " " + rc : ""}`;
-  ring.style.setProperty("--score", String(score));
-  ring.setAttribute("aria-label", `Fit score ${score}`);
-
+  ring.className = "score-ring lv-ring";
+  ring.style.setProperty("--score", "100");
+  ring.setAttribute("aria-hidden", "true");
   const val = document.createElement("span");
   val.className = "score-val";
-  val.textContent = initial;
+  val.textContent = initialsOf(lead.name || `${lead.firstName || ""} ${lead.lastName || ""}`.trim());
   ring.appendChild(val);
 
-  // Main content column.
   const col = document.createElement("div");
   col.className = "lv-col";
 
   const row1 = document.createElement("div");
   row1.className = "lv-row1";
-
   const name = document.createElement("span");
   name.className = "lv-name";
   name.textContent = lead.name || "Unknown";
   row1.appendChild(name);
-
-  if (lead.source) {
-    const src = document.createElement("span");
-    src.className = "chip lv-source";
-    src.textContent = lead.source;
-    row1.appendChild(src);
+  if (lead.capturedAt) {
+    const time = document.createElement("span");
+    time.className = "lv-time";
+    time.textContent = relTime(lead.capturedAt);
+    time.title = new Date(lead.capturedAt).toLocaleString();
+    row1.appendChild(time);
   }
-
-  // Score badge.
-  const scoreBadge = document.createElement("span");
-  scoreBadge.className = `chip lv-score-badge ${rc === "hot" ? "live" : rc === "warm" ? "warn" : ""}`;
-  scoreBadge.textContent = `${score}`;
-  scoreBadge.title = `Fit score: ${score}/100`;
-  row1.appendChild(scoreBadge);
-
   col.appendChild(row1);
 
-  if (lead.snippet) {
-    const snip = document.createElement("p");
-    snip.className = "lv-snippet";
-    snip.textContent = lead.snippet.length > 100
-      ? lead.snippet.slice(0, 100) + "…"
-      : lead.snippet;
-    col.appendChild(snip);
+  const subline = [lead.title, lead.company].filter(Boolean).join(" · ");
+  if (subline) {
+    const sub = document.createElement("div");
+    sub.className = "lv-sub";
+    sub.textContent = subline;
+    col.appendChild(sub);
+  }
+
+  const badges = PROVIDERS.map((p) => buildSyncBadge(lead, p)).filter(Boolean);
+  if (badges.length) {
+    const badgeRow = document.createElement("div");
+    badgeRow.className = "lv-badges";
+    badges.forEach((b) => badgeRow.appendChild(b));
+    col.appendChild(badgeRow);
   }
 
   // Actions row.
   const actions = document.createElement("div");
   actions.className = "lv-actions";
 
-  // [Open …] — opens the lead's source post (external) when it's off-origin,
-  // otherwise falls back to the SalesOS leads page. Label is made honest so we
-  // never claim "Open in SalesOS" while sending the user to a scraped URL.
-  const hasExternalUrl = lead.url && /^https?:\/\//i.test(lead.url);
-  const isSameOrigin = hasExternalUrl && sameOrigin(lead.url, salesUrl);
-  const openBtn = document.createElement("button");
-  openBtn.type = "button";
-  openBtn.className = "btn btn-ghost lv-action";
-  const openSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="13" height="13"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>`;
-  if (hasExternalUrl && !isSameOrigin) {
-    const host = urlHost(lead.url);
-    openBtn.innerHTML = `${openSvg} Open source ↗`;
-    openBtn.title = host ? `Open the original post on ${host}` : "Open the original post";
-  } else {
-    openBtn.innerHTML = `${openSvg} Open in SalesOS`;
-  }
-  openBtn.addEventListener("click", () => {
-    const dest = hasExternalUrl ? lead.url : `${salesUrl}/leads`;
-    chrome.tabs.create({ url: dest });
+  PROVIDERS.forEach((p) => {
+    const url = lead.syncStatus?.[p]?.url;
+    if (!url) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-ghost lv-action";
+    btn.innerHTML = `${OPEN_SVG} Open in ${PROVIDER_LABEL[p]}`;
+    btn.addEventListener("click", () => chrome.tabs.create({ url }));
+    actions.appendChild(btn);
   });
-  actions.appendChild(openBtn);
 
-  // [Ask AI]
   const askBtn = document.createElement("button");
   askBtn.type = "button";
   askBtn.className = "btn btn-ghost lv-action";
-  askBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="13" height="13"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg> Ask AI`;
-  askBtn.addEventListener("click", () => {
-    const prefill = `Why is ${lead.name || "this lead"} scored ${score}? ${lead.reasoning || lead.snippet || ""}`.trim();
-    chrome.storage.local.set({ chatPrefill: prefill }).then(() => {
-      showView("chat");
-    });
+  askBtn.innerHTML = `${ASK_SVG} Ask AI`;
+  askBtn.addEventListener("click", async () => {
+    await chrome.storage.local.set({ chatPrefill: askAiPrefill(lead) });
+    showView("chat");
   });
   actions.appendChild(askBtn);
 
-  // [Dismiss]
   const dismissBtn = document.createElement("button");
   dismissBtn.type = "button";
   dismissBtn.className = "btn btn-ghost lv-action lv-dismiss";
-  dismissBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="13" height="13"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg> Dismiss`;
-  dismissBtn.addEventListener("click", () => {
-    dismissLead(lead.id, card);
-  });
+  dismissBtn.innerHTML = `${DISMISS_SVG} Dismiss`;
+  dismissBtn.addEventListener("click", () => dismissLead(lead.id, card));
   actions.appendChild(dismissBtn);
 
   col.appendChild(actions);
   card.append(ring, col);
-
-  // Hover / focus flyout (400ms delay). Making the card focusable + wiring
-  // focusin/focusout lets keyboard users reach the reasoning too.
-  const flyoutContent = lead.reasoning || lead.snippet;
-  if (flyoutContent) {
-    card.tabIndex = 0;
-    card.addEventListener("mouseenter", (e) => scheduleFlyout(e, card, flyoutContent));
-    card.addEventListener("mouseleave", () => cancelFlyout());
-    card.addEventListener("focusin", (e) => scheduleFlyout(e, card, flyoutContent));
-    card.addEventListener("focusout", (e) => {
-      // Ignore focus moving between children of the same card.
-      if (card.contains(e.relatedTarget)) return;
-      cancelFlyout();
-      dismissFlyout();
-    });
-  }
-
   return card;
 }
 
@@ -437,65 +413,81 @@ function buildLeadCard(lead, salesUrl) {
 // ---------------------------------------------------------------------------
 
 async function dismissLead(id, cardEl) {
-  dismissedIds.add(id);
-  thisRunIds.delete(id);
-  await chrome.storage.local.set({ dismissedLeads: [...dismissedIds] });
+  try {
+    await leadstore.remove(id);
+  } catch {
+    toast("Couldn't remove that lead — try again", "danger");
+    return;
+  }
+
   cardEl.style.transition = "opacity 0.18s, transform 0.18s";
   cardEl.style.opacity = "0";
   cardEl.style.transform = "translateX(8px)";
   setTimeout(() => {
+    // Capture the group wrapper before detaching cardEl (remove() clears parentNode).
+    const groupBody = cardEl.closest(".lv-group-body");
     cardEl.remove();
-    // If a group body is now empty, remove the group too.
-    const body = cardEl.closest(".lv-group-body");
-    if (body && !body.children.length) {
-      body.closest(".lv-group")?.remove();
+    if (groupBody && !groupBody.children.length) {
+      groupBody.closest(".lv-group")?.remove();
     }
-    // Update the title count.
-    if (els) {
-      const remaining = els.body.querySelectorAll(".lv-card").length;
+    if (!els) return;
+    const remaining = els.body.querySelectorAll(".lv-card").length;
+    if (remaining === 0) {
+      renderEmpty(true);
+    } else {
       els.title.textContent = `Leads · ${remaining}`;
     }
   }, 200);
 }
 
 // ---------------------------------------------------------------------------
-// Hover flyout
+// Retry — re-run a failed CRM sync for one provider
 // ---------------------------------------------------------------------------
 
-function scheduleFlyout(e, anchorEl, text) {
-  cancelFlyout();
-  flyoutTimer = setTimeout(() => {
-    showFlyout(anchorEl, text);
-  }, 400);
+async function retrySync(lead, provider) {
+  const api = PROVIDER_API[provider];
+  const label = PROVIDER_LABEL[provider];
+
+  if (!(await api.isConnected())) {
+    toast(`${label} isn't connected — connect it in Settings`, "warn");
+    return;
+  }
+
+  await leadstore.setSync(lead.id, provider, { state: "pending" });
+  await refreshCard(lead.id);
+
+  try {
+    const dup =
+      provider === "hubspot"
+        ? await api.searchContact({ email: lead.email, name: lead.name })
+        : await api.queryLead({ email: lead.email, name: lead.name });
+    if (dup) {
+      await leadstore.setSync(lead.id, provider, { state: "duplicate", id: dup.id, url: dup.url });
+    } else {
+      const created = provider === "hubspot" ? await api.createContact(lead) : await api.createLead(lead);
+      await leadstore.setSync(lead.id, provider, { state: "synced", id: created.id, url: created.url });
+      toast(`Synced to ${label}`, "ok");
+    }
+  } catch (e) {
+    if (e.reconnect) showReconnect(`${label} session expired — reconnect`);
+    await leadstore.setSync(lead.id, provider, { state: "failed", error: String(e.message || e) });
+    toast(`${label} sync failed again`, "danger");
+  } finally {
+    await refreshCard(lead.id);
+  }
 }
 
-function cancelFlyout() {
-  if (flyoutTimer) { clearTimeout(flyoutTimer); flyoutTimer = null; }
-}
-
-function showFlyout(anchorEl, text) {
-  dismissFlyout();
-  const f = document.createElement("div");
-  f.className = "lv-flyout";
-  f.textContent = text;
-  document.body.appendChild(f);
-  flyoutEl = f;
-
-  // Position below the anchor card.
-  const rect = anchorEl.getBoundingClientRect();
-  const fw = 260;
-  let left = rect.left;
-  if (left + fw > window.innerWidth - 8) left = window.innerWidth - fw - 8;
-  f.style.left = `${Math.max(8, left)}px`;
-  f.style.top = `${rect.bottom + 4}px`;
-  f.style.width = `${fw}px`;
-
-  // Dismiss on hover-off.
-  f.addEventListener("mouseleave", dismissFlyout);
-}
-
-function dismissFlyout() {
-  if (flyoutEl) { flyoutEl.remove(); flyoutEl = null; }
+/** Re-render one lead's card in place from the current store state. */
+async function refreshCard(id) {
+  if (!els) return;
+  const old = els.body.querySelector(`.lv-card[data-lead-id="${CSS.escape(id)}"]`);
+  if (!old) return;
+  const fresh = await leadstore.byId(id);
+  if (!fresh) {
+    old.remove();
+    return;
+  }
+  old.replaceWith(buildLeadCard(fresh));
 }
 
 // ---------------------------------------------------------------------------
@@ -541,14 +533,10 @@ function injectStyles() {
     .lv-skel-lines { flex:1; display:flex; flex-direction:column; gap:7px; }
     .lv-skel-name { height:13px; border-radius:6px; width:55%; }
     .lv-skel-sub  { height:11px; border-radius:6px; width:80%; }
-    @keyframes skel-shimmer {
-      0%   { background-position: -200px 0; }
-      100% { background-position: calc(200px + 100%) 0; }
-    }
     .skel-pulse {
       background:linear-gradient(90deg, var(--color-surface-2) 25%, var(--color-surface-3) 50%, var(--color-surface-2) 75%);
       background-size:400px 100%;
-      animation:skel-shimmer 1.4s ease-in-out infinite;
+      animation:apexShimmer 1.4s ease-in-out infinite;
     }
 
     /* Group */
@@ -576,17 +564,27 @@ function injectStyles() {
       display:flex; align-items:flex-start; gap:10px;
       padding:10px 12px;
     }
+    .lv-ring { width:42px; height:42px; }
     .lv-col { flex:1; min-width:0; display:flex; flex-direction:column; gap:4px; }
-    .lv-row1 { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
-    .lv-name { font-weight:650; font-size:13px; color:var(--color-ink); flex-shrink:0; }
-    .lv-source { font-size:11px; }
-    .lv-score-badge { font-size:11px; margin-left:auto; flex-shrink:0; }
+    .lv-row1 { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; }
+    .lv-name { font-weight:650; font-size:13px; color:var(--color-ink); }
+    .lv-time { font-size:11px; color:var(--color-ink-faint); margin-left:auto; flex-shrink:0; }
 
-    /* Snippet */
-    .lv-snippet {
+    /* Title · company */
+    .lv-sub {
       margin:0; font-size:12px; color:var(--color-ink-dim);
-      line-height:1.45; white-space:pre-wrap; word-break:break-word;
+      line-height:1.4; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
     }
+
+    /* Per-CRM sync badges */
+    .lv-badges { display:flex; flex-wrap:wrap; gap:6px; margin-top:2px; }
+    .lv-badge-wrap { display:inline-flex; align-items:center; gap:4px; }
+    .lv-retry {
+      font-family:inherit; font-size:11px; font-weight:600;
+      color:var(--color-ink-faint); background:transparent; border:0;
+      cursor:pointer; padding:2px 2px; text-decoration:underline;
+    }
+    .lv-retry:hover { color:var(--color-danger); }
 
     /* Actions */
     .lv-actions { display:flex; gap:4px; flex-wrap:wrap; margin-top:2px; }
@@ -596,18 +594,6 @@ function injectStyles() {
     }
     .lv-action:hover { color:var(--color-ink); background:var(--color-surface-2); }
     .lv-dismiss:hover { color:var(--color-danger); }
-
-    /* Hover flyout */
-    .lv-flyout {
-      position:fixed; z-index:9999;
-      background:var(--color-surface); color:var(--color-ink);
-      border:1px solid var(--color-border-bright);
-      border-radius:var(--radius-card);
-      box-shadow:var(--shadow-hover);
-      padding:10px 12px; font-size:12px; line-height:1.5;
-      white-space:pre-wrap; word-break:break-word;
-      pointer-events:auto;
-    }
   `;
 
   const style = document.createElement("style");
