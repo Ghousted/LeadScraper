@@ -29,7 +29,8 @@ export class OAuthError extends Error {
 
 export async function launchFlow({ authUrl, expectState, timeoutMs = 120000 }) {
   const flow = chrome.identity.launchWebAuthFlow({ url: authUrl, interactive: true });
-  const timeout = new Promise((_, rej) => setTimeout(() => rej(new OAuthError("timeout")), timeoutMs));
+  let timer;
+  const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new OAuthError("timeout")), timeoutMs); });
   let redirect;
   try {
     redirect = await Promise.race([flow, timeout]);
@@ -37,6 +38,8 @@ export async function launchFlow({ authUrl, expectState, timeoutMs = 120000 }) {
     if (e instanceof OAuthError) throw e;
     const m = e?.message || "";
     throw new OAuthError(/cancel|closed|did not (approve|complete)/i.test(m) ? "cancelled" : "failed", m);
+  } finally {
+    clearTimeout(timer);
   }
   if (!redirect) throw new OAuthError("cancelled");
   const u = new URL(redirect);
