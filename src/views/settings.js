@@ -1,27 +1,40 @@
 // ============================================================================
 // Apex Sales — Settings view
-// Lets the user configure their SalesOS URL + ingest key.
+// Integrations (HubSpot + Salesforce connect cards), the Gemini API key, and
+// an Advanced section (Salesforce sandbox toggle + proxy origin override).
 //
-// Ported from popup-original.js loadCfg / save handler, elevated to the
-// side-panel view contract.
+// The extension no longer talks to a SalesOS backend (salesUrl/ingestKey) —
+// leads are written straight to HubSpot/Salesforce via OAuth, and Gemini
+// powers chat/summaries/scoring directly. See src/lib/config.js OPEN ITEMs
+// (proxy Worker origin, HubSpot client id, Salesforce consumer key).
 //
-// Fields (bound to chrome.storage.local):
-//   salesUrl   — base URL, e.g. https://app.mysales.io
-//   ingestKey  — x-tarsi-key header value
+// Connect-card state machine (idle -> connecting -> connected -> error),
+// one per provider (src/lib/hubspot.js, src/lib/salesforce.js):
+//   idle       -> user clicks Connect            -> connecting
+//   connecting -> api.connect() resolves          -> connected
+//   connecting -> api.connect() rejects, OAuthError.kind:
+//                   "cancelled"                   -> idle (not an error)
+//                   "denied" | "timeout" | "failed" -> error
+//   connected  -> user clicks Disconnect          -> idle
+// onChange() fires on every connect/disconnect and recomputes the header
+// connection dot from hubspot.isConnected() || salesforce.isConnected().
 //
-// On save: chrome.storage.local.set → setConn("ok") → toast("Saved").
+// Gemini key: stored locally under STORAGE.geminiKey via chrome.storage.local
+// — never sent anywhere except Gemini API calls (src/lib/gemini.js).
 //
-// Test Connection: GET {salesUrl}/api/capture/searches with x-tarsi-key header
-//   200   → "Connected · N searches" (chip.live)
-//   401/403 → "Invalid key" (chip.danger)
-//   network error → "Couldn't reach SalesOS" (chip.warn)
+// Advanced settings live under STORAGE.settings as { sfSandbox, proxyOrigin,
+// geminiModel } (geminiModel is read/written elsewhere, so saves here merge
+// rather than clobber). Toggling the Salesforce sandbox only takes effect on
+// the *next* OAuth connect — an inline hint prompts reconnecting.
 //
-// Advanced config: link to chrome.runtime.openOptionsPage() or onboarding.html.
-//
-// Conforms to view contract: export mount(rootEl) + onShow().
+// Conforms to the view contract (see panel.js): export mount(rootEl) +
+// onShow(); scoped styles injected once, guarded by stylesInjected.
 // ============================================================================
 
-import { getCfg, setConn, toast } from "../panel.js";
+import { toast, setConn, showView } from "../panel.js";
+import * as hubspot from "../lib/hubspot.js";
+import * as salesforce from "../lib/salesforce.js";
+import { STORAGE, proxyOrigin } from "../lib/config.js";
 
 // ---------------------------------------------------------------------------
 // State
@@ -29,6 +42,38 @@ import { getCfg, setConn, toast } from "../panel.js";
 
 /** Cached element refs (populated in mount()). */
 let els = null;
+
+/** Controller returned by the Salesforce connectCard, used by the sandbox
+ *  toggle's inline "Reconnect" hint. */
+let sfCardCtrl = null;
+
+// ---------------------------------------------------------------------------
+// Icons (inline SVG — MV3 CSP blocks remote assets)
+// ---------------------------------------------------------------------------
+
+const EYE_OPEN =
+  `<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>`;
+const EYE_OFF =
+  `<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19M1 1l22 22"/><path d="M6.71 6.71A10 10 0 0 0 1 12s4 8 11 8a10 10 0 0 0 5.29-1.5"/>`;
+
+// HubSpot brand chip — white-stroke "sprocket" (3 nodes + connecting lines).
+const HUBSPOT_ICON = `
+  <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" aria-hidden="true" width="18" height="18">
+    <circle cx="12" cy="5.5" r="2.3"/><circle cx="5.5" cy="17.5" r="2.3"/><circle cx="18.5" cy="17.5" r="2.3"/>
+    <line x1="12" y1="7.8" x2="6.9" y2="15.4"/><line x1="12" y1="7.8" x2="17.1" y2="15.4"/><line x1="7.8" y1="17.5" x2="16.2" y2="17.5"/>
+  </svg>`;
+
+// Salesforce brand chip — white filled cloud glyph.
+const SALESFORCE_ICON = `
+  <svg viewBox="0 0 24 24" fill="#fff" aria-hidden="true" width="18" height="18">
+    <path d="M9.9 7.2a3.9 3.9 0 0 1 3.05 1.47 2.65 2.65 0 0 1 1.1-.24 2.7 2.7 0 0 1 2.7 2.63 3.1 3.1 0 0 1-.4 6.17H8.1a3.55 3.55 0 0 1-.6-7.05A3.9 3.9 0 0 1 9.9 7.2z"/>
+  </svg>`;
+
+// Unlink / disconnect icon — 26x26 compact ghost circle control.
+const UNLINK_ICON = `
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="14" height="14">
+    <path d="M9 7 7.5 5.5a3.5 3.5 0 0 0-5 5L4 12"/><path d="M15 17l1.5 1.5a3.5 3.5 0 0 0 5-5L20 12"/><line x1="8.5" y1="15.5" x2="15.5" y2="8.5"/>
+  </svg>`;
 
 // ---------------------------------------------------------------------------
 // mount() — build the UI once
@@ -42,222 +87,282 @@ export function mount(rootEl) {
       <div class="sv-body">
 
         <div class="sv-section">
-          <h2 class="sv-heading">Connection</h2>
-          <p class="sv-desc">Connect to your SalesOS tenant to sync leads and run harvests.</p>
+          <p class="sv-caption">Integrations</p>
 
-          <div class="sv-field">
-            <label class="sv-label" for="svSalesUrl">SalesOS URL</label>
-            <input
-              id="svSalesUrl"
-              class="input"
-              type="url"
-              placeholder="https://app.yoursalesOS.com"
-              spellcheck="false"
-              autocomplete="off"
-            />
+          <div class="cc card" id="ccHub">
+            <div class="cc-icon" style="background:#FF7A59">${HUBSPOT_ICON}</div>
+            <div class="cc-body">
+              <p class="cc-title">HubSpot</p>
+              <p class="cc-sub">Syncs to Contacts</p>
+            </div>
+            <div class="cc-control"></div>
           </div>
 
-          <div class="sv-field">
-            <label class="sv-label" for="svIngestKey">Ingest key</label>
-            <input
-              id="svIngestKey"
-              class="input sv-key-input"
-              type="password"
-              placeholder="sk-…"
-              spellcheck="false"
-              autocomplete="off"
-            />
-            <button type="button" class="sv-show-key btn btn-ghost" id="svShowKey" aria-label="Toggle key visibility">
-              <svg id="svEyeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="16" height="16"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-            </button>
+          <div class="cc card" id="ccSf">
+            <div class="cc-icon" style="background:#00A1E0">${SALESFORCE_ICON}</div>
+            <div class="cc-body">
+              <p class="cc-title">Salesforce</p>
+              <p class="cc-sub">Creates Leads</p>
+            </div>
+            <div class="cc-control"></div>
           </div>
-
-          <div class="sv-actions">
-            <button type="button" class="btn btn-accent sv-save" id="svSave">Save</button>
-            <button type="button" class="btn btn-ghost sv-test" id="svTest">Test connection</button>
-          </div>
-
-          <div class="sv-test-result" id="svTestResult" style="display:none"></div>
         </div>
 
         <div class="sv-divider"></div>
 
         <div class="sv-section">
-          <h2 class="sv-heading">Advanced</h2>
-          <p class="sv-desc">Open the full onboarding page to configure advanced options, manage integrations, or reset your setup.</p>
-          <button type="button" class="btn btn-ghost sv-options" id="svOptions">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="15" height="15"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93l-1.41 1.41M4.93 4.93l1.41 1.41M12 2v2M12 20v2M20 12h2M2 12h2M19.07 19.07l-1.41-1.41M4.93 19.07l1.41-1.41"/></svg>
-            Open onboarding &amp; options
-          </button>
+          <h2 class="sv-heading">Gemini</h2>
+          <p class="sv-desc">Powers Apex's AI chat, summaries and lead scoring. Stored locally — only sent to Google's Gemini API when you use AI features.</p>
+
+          <div class="sv-field">
+            <label class="sv-label" for="svGeminiKey">Gemini API key</label>
+            <input
+              id="svGeminiKey"
+              class="input sv-key-input"
+              type="password"
+              placeholder="AIza…"
+              spellcheck="false"
+              autocomplete="off"
+            />
+            <button type="button" class="sv-show-key btn btn-ghost" id="svGeminiShowKey" aria-label="Toggle key visibility">
+              <svg id="svGeminiEyeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="16" height="16">${EYE_OPEN}</svg>
+            </button>
+          </div>
+
+          <div class="sv-actions">
+            <button type="button" class="btn btn-accent" id="svGeminiSave">Save</button>
+            <button type="button" class="btn btn-ghost" id="svOpenChat">Open Chat →</button>
+          </div>
         </div>
+
+        <div class="sv-divider"></div>
+
+        <details class="sv-advanced" id="svAdvanced">
+          <summary class="sv-advanced-summary">Advanced</summary>
+          <div class="sv-advanced-body">
+
+            <div class="sv-toggle-row">
+              <div class="sv-toggle-copy">
+                <p class="sv-toggle-title">Use Salesforce sandbox</p>
+                <p class="sv-toggle-sub">Authenticate against test.salesforce.com instead of production.</p>
+              </div>
+              <label class="sv-toggle">
+                <input type="checkbox" id="svSfSandbox" />
+                <span class="sv-toggle-track"><span class="sv-toggle-thumb"></span></span>
+              </label>
+            </div>
+            <p class="sv-hint" id="svSandboxHint" style="display:none"></p>
+
+            <div class="sv-field">
+              <label class="sv-label" for="svProxy">Proxy origin</label>
+              <input
+                id="svProxy"
+                class="input sv-mono"
+                type="text"
+                placeholder=""
+                spellcheck="false"
+                autocomplete="off"
+              />
+              <p class="sv-desc sv-desc-tight">Overrides the default Apex proxy used for HubSpot's OAuth token exchange. Leave blank to use the default. <span class="sv-open-item">OPEN ITEM</span></p>
+            </div>
+
+          </div>
+        </details>
 
       </div>
     </div>
   `;
 
   els = {
-    urlInput: rootEl.querySelector("#svSalesUrl"),
-    keyInput: rootEl.querySelector("#svIngestKey"),
-    showKey: rootEl.querySelector("#svShowKey"),
-    eyeIcon: rootEl.querySelector("#svEyeIcon"),
-    save: rootEl.querySelector("#svSave"),
-    test: rootEl.querySelector("#svTest"),
-    testResult: rootEl.querySelector("#svTestResult"),
-    options: rootEl.querySelector("#svOptions"),
+    ccHub: rootEl.querySelector("#ccHub"),
+    ccSf: rootEl.querySelector("#ccSf"),
+    geminiKey: rootEl.querySelector("#svGeminiKey"),
+    geminiShowKey: rootEl.querySelector("#svGeminiShowKey"),
+    geminiEyeIcon: rootEl.querySelector("#svGeminiEyeIcon"),
+    geminiSave: rootEl.querySelector("#svGeminiSave"),
+    openChat: rootEl.querySelector("#svOpenChat"),
+    sandbox: rootEl.querySelector("#svSfSandbox"),
+    sandboxHint: rootEl.querySelector("#svSandboxHint"),
+    proxy: rootEl.querySelector("#svProxy"),
   };
 
-  els.save.addEventListener("click", handleSave);
-  els.test.addEventListener("click", handleTest);
-  els.options.addEventListener("click", openOptions);
-
-  // Toggle password visibility.
-  els.showKey.addEventListener("click", () => {
-    const isPass = els.keyInput.type === "password";
-    els.keyInput.type = isPass ? "text" : "password";
-    els.eyeIcon.innerHTML = isPass
-      ? `<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19M1 1l22 22"/><path d="M6.71 6.71A10 10 0 0 0 1 12s4 8 11 8a10 10 0 0 0 5.29-1.5"/>`
-      : `<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>`;
+  // --- Connect cards ---------------------------------------------------
+  connectCard({
+    el: els.ccHub,
+    api: hubspot,
+    name: "HubSpot",
+    copy: { idle: "Syncs to Contacts", connected: "Syncs to Contacts" },
+    onChange: refreshConn,
   });
-
-  // Allow Enter in either field to trigger save.
-  [els.urlInput, els.keyInput].forEach((inp) => {
-    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") handleSave(); });
+  sfCardCtrl = connectCard({
+    el: els.ccSf,
+    api: salesforce,
+    name: "Salesforce",
+    copy: { idle: "Creates Leads", connected: "Creates Leads" },
+    onChange: refreshConn,
   });
+  refreshConn();
+
+  // --- Gemini key --------------------------------------------------------
+  els.geminiSave.addEventListener("click", handleGeminiSave);
+  els.geminiKey.addEventListener("keydown", (e) => { if (e.key === "Enter") handleGeminiSave(); });
+  els.geminiShowKey.addEventListener("click", () => {
+    const isPass = els.geminiKey.type === "password";
+    els.geminiKey.type = isPass ? "text" : "password";
+    els.geminiEyeIcon.innerHTML = isPass ? EYE_OFF : EYE_OPEN;
+  });
+  els.openChat.addEventListener("click", () => showView("chat"));
+
+  // --- Advanced ------------------------------------------------------------
+  els.sandbox.addEventListener("change", handleSandboxChange);
+  els.proxy.addEventListener("change", handleProxyChange);
 }
 
 // ---------------------------------------------------------------------------
-// onShow() — load config from storage each time the view is activated
+// onShow() — repopulate from storage + re-sync connect cards each activation
 // ---------------------------------------------------------------------------
 
-export function onShow() {
+export async function onShow() {
   if (!els) return;
-  getCfg().then(({ salesUrl, ingestKey }) => {
-    els.urlInput.value = salesUrl || "";
-    els.keyInput.value = ingestKey || "";
-    hideTestResult();
-  });
+
+  const [keyRow, settingsRow, effectiveProxy] = await Promise.all([
+    chrome.storage.local.get(STORAGE.geminiKey),
+    chrome.storage.local.get(STORAGE.settings),
+    proxyOrigin(),
+  ]);
+
+  els.geminiKey.value = keyRow[STORAGE.geminiKey] || "";
+
+  const settings = settingsRow[STORAGE.settings] || {};
+  els.sandbox.checked = !!settings.sfSandbox;
+  els.proxy.value = settings.proxyOrigin || "";
+  els.proxy.placeholder = effectiveProxy;
+  hideSandboxHint();
+
+  refreshConn();
 }
 
 // ---------------------------------------------------------------------------
-// Save
+// Connect-card state machine — idle -> connecting -> connected -> error.
+// One factory drives both HubSpot and Salesforce cards.
 // ---------------------------------------------------------------------------
 
-async function handleSave() {
-  if (!els) return;
+function connectCard({ el, api, name, copy, onChange }) {
+  const sub = el.querySelector(".cc-sub");
+  const ctrl = el.querySelector(".cc-control");
 
-  const salesUrl = els.urlInput.value.trim().replace(/\/$/, "");
-  const ingestKey = els.keyInput.value.trim();
-
-  if (!salesUrl) {
-    shake(els.urlInput);
-    toast("Enter your SalesOS URL first", "warn");
-    return;
+  function render(state) {
+    sub.classList.remove("cc-err");
+    if (state === "idle") {
+      sub.textContent = copy.idle;
+      ctrl.innerHTML = `<button type="button" class="btn btn-ghost cc-connect">Connect</button>`;
+    } else if (state === "connecting") {
+      sub.textContent = "Authorizing…";
+      ctrl.innerHTML = `<span class="cc-spin" aria-hidden="true"></span><span class="cc-dim">Connecting…</span>`;
+    } else if (state === "connected") {
+      sub.textContent = copy.connected;
+      ctrl.innerHTML =
+        `<span class="chip live">✓ Connected</span>` +
+        `<button type="button" class="btn-icon compact cc-disconnect" aria-label="Disconnect ${name}">${UNLINK_ICON}</button>`;
+    } else if (state === "error") {
+      sub.textContent = "Couldn't connect — try again";
+      sub.classList.add("cc-err");
+      ctrl.innerHTML = `<button type="button" class="btn btn-ghost cc-connect">Retry</button>`;
+    }
+    wire();
   }
 
-  await chrome.storage.local.set({ salesUrl, ingestKey });
-  setConn("ok");
-  toast("Saved", "ok");
-  hideTestResult();
-}
-
-// ---------------------------------------------------------------------------
-// Test connection
-// ---------------------------------------------------------------------------
-
-async function handleTest() {
-  if (!els) return;
-
-  const salesUrl = els.urlInput.value.trim().replace(/\/$/, "");
-  const ingestKey = els.keyInput.value.trim();
-
-  if (!salesUrl || !ingestKey) {
-    toast("Fill in both fields before testing", "warn");
-    return;
-  }
-
-  setBusy(els.test, "Testing…");
-  hideTestResult();
-
-  try {
-    const res = await fetch(`${salesUrl}/api/capture/searches`, {
-      headers: { "x-tarsi-key": ingestKey },
+  function wire() {
+    ctrl.querySelector(".cc-connect")?.addEventListener("click", async () => {
+      render("connecting");
+      try {
+        await api.connect();
+        render("connected");
+        onChange?.();
+      } catch (e) {
+        // A user-cancelled OAuth consent returns to idle, not an error state.
+        render(e?.kind === "cancelled" ? "idle" : "error");
+      }
     });
-
-    if (res.status === 401 || res.status === 403) {
-      showTestResult("Invalid key", "danger");
-      clearBusy(els.test, "Test connection");
-      return;
-    }
-
-    if (!res.ok) {
-      showTestResult(`Server error (${res.status})`, "warn");
-      clearBusy(els.test, "Test connection");
-      return;
-    }
-
-    const data = await res.json().catch(() => ({}));
-    const count = (data.searches || []).length;
-    showTestResult(`Connected · ${count} search${count === 1 ? "" : "es"}`, "live");
-  } catch {
-    showTestResult("Couldn't reach SalesOS", "warn");
-  } finally {
-    clearBusy(els.test, "Test connection");
+    ctrl.querySelector(".cc-disconnect")?.addEventListener("click", async () => {
+      await api.disconnect();
+      render("idle");
+      onChange?.();
+    });
   }
+
+  api.isConnected().then((c) => render(c ? "connected" : "idle"));
+
+  return { forceIdle: () => render("idle") };
 }
 
-function showTestResult(msg, tone) {
+// ---------------------------------------------------------------------------
+// Header connection dot
+// ---------------------------------------------------------------------------
+
+async function refreshConn() {
+  const [h, s] = await Promise.all([hubspot.isConnected(), salesforce.isConnected()]);
+  setConn(h || s ? "ok" : "err");
+}
+
+// ---------------------------------------------------------------------------
+// Gemini key save
+// ---------------------------------------------------------------------------
+
+async function handleGeminiSave() {
   if (!els) return;
-  els.testResult.textContent = msg;
-  els.testResult.className = `sv-test-result chip ${tone || ""}`;
-  els.testResult.style.display = "";
+  const key = els.geminiKey.value.trim();
+  await chrome.storage.local.set({ [STORAGE.geminiKey]: key });
+  toast(key ? "Gemini key saved" : "Gemini key cleared", "ok");
 }
 
-function hideTestResult() {
+// ---------------------------------------------------------------------------
+// Advanced: Salesforce sandbox toggle + proxy origin override
+// ---------------------------------------------------------------------------
+
+async function readSettings() {
+  return (await chrome.storage.local.get(STORAGE.settings))[STORAGE.settings] || {};
+}
+
+async function handleSandboxChange() {
   if (!els) return;
-  els.testResult.style.display = "none";
-  els.testResult.textContent = "";
-  els.testResult.className = "sv-test-result";
+  const sfSandbox = els.sandbox.checked;
+  const settings = await readSettings();
+  await chrome.storage.local.set({ [STORAGE.settings]: { ...settings, sfSandbox } });
+
+  const connected = await salesforce.isConnected();
+  els.sandboxHint.innerHTML = connected
+    ? `Disconnect and reconnect Salesforce to switch environments. <button type="button" class="btn btn-ghost sv-hint-btn" id="svSandboxReconnect">Reconnect Salesforce</button>`
+    : `This takes effect the next time you connect Salesforce.`;
+  els.sandboxHint.style.display = "";
+  els.sandboxHint.querySelector("#svSandboxReconnect")?.addEventListener("click", handleSandboxReconnect);
 }
 
-// ---------------------------------------------------------------------------
-// Options page
-// ---------------------------------------------------------------------------
-
-function openOptions() {
-  if (chrome.runtime.openOptionsPage) {
-    chrome.runtime.openOptionsPage();
-  } else {
-    // Fallback: open onboarding.html directly.
-    chrome.tabs.create({ url: chrome.runtime.getURL("src/onboarding.html") });
-  }
+async function handleSandboxReconnect() {
+  if (!els) return;
+  await salesforce.disconnect();
+  sfCardCtrl?.forceIdle();
+  refreshConn();
+  hideSandboxHint();
+  toast("Salesforce disconnected — click Connect to sign in again.", "info");
 }
 
-// ---------------------------------------------------------------------------
-// UI helpers
-// ---------------------------------------------------------------------------
-
-function setBusy(btn, label) {
-  if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
-  btn.innerHTML = `<span class="sv-spin"></span> ${label}`;
-  btn.disabled = true;
+function hideSandboxHint() {
+  if (!els) return;
+  els.sandboxHint.style.display = "none";
+  els.sandboxHint.innerHTML = "";
 }
 
-function clearBusy(btn, label) {
-  if (btn.dataset.origHtml) {
-    btn.innerHTML = btn.dataset.origHtml;
-    delete btn.dataset.origHtml;
-  } else if (label) {
-    btn.textContent = label;
-  }
-  btn.disabled = false;
-}
-
-function shake(el) {
-  el.classList.remove("sv-shake");
-  void el.offsetWidth; // force reflow so the animation restarts
-  el.classList.add("sv-shake");
-  el.addEventListener("animationend", () => el.classList.remove("sv-shake"), { once: true });
-  el.focus();
+async function handleProxyChange() {
+  if (!els) return;
+  const value = els.proxy.value.trim().replace(/\/$/, "");
+  const settings = await readSettings();
+  const next = { ...settings };
+  if (value) next.proxyOrigin = value;
+  else delete next.proxyOrigin;
+  await chrome.storage.local.set({ [STORAGE.settings]: next });
+  els.proxy.placeholder = await proxyOrigin();
+  toast("Proxy origin saved", "ok");
 }
 
 // ---------------------------------------------------------------------------
@@ -277,14 +382,42 @@ function injectStyles() {
     .sv-section { display:flex; flex-direction:column; gap:10px; padding:4px 0 16px; }
     .sv-heading { font-size:13px; font-weight:700; color:var(--color-ink); margin:0 0 2px; }
     .sv-desc { margin:0; font-size:12px; color:var(--color-ink-dim); line-height:1.5; }
+    .sv-desc-tight { margin-top:6px; font-size:11px; }
 
-    .sv-divider { height:1px; background:var(--color-border); margin:0 0 12px; }
+    .sv-caption {
+      margin:0 0 2px; font-size:10.5px; font-weight:700; letter-spacing:.06em;
+      text-transform:uppercase; color:var(--color-ink-faint);
+    }
 
-    /* Fields */
+    .sv-divider { height:1px; background:var(--color-border); margin:0 0 16px; }
+
+    /* Connect cards (Integrations) */
+    .cc { display:flex; align-items:center; gap:11px; padding:11px 12px; }
+    .cc + .cc { margin-top:8px; }
+    .cc-icon {
+      width:34px; height:34px; border-radius:10px; flex-shrink:0;
+      display:flex; align-items:center; justify-content:center;
+    }
+    .cc-body { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
+    .cc-title { margin:0; font-size:13px; font-weight:600; color:var(--color-ink); }
+    .cc-sub { margin:0; font-size:11px; color:var(--color-ink-dim); }
+    .cc-sub.cc-err { color:var(--color-red); }
+    .cc-control { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+    .cc-control .btn { height:32px; min-height:32px; padding:0 14px; }
+    .cc-dim { font-size:11.5px; font-weight:600; color:var(--color-ink-dim); white-space:nowrap; }
+
+    /* apexSpin keyframe already defined globally in shared.css. */
+    .cc-spin {
+      display:inline-block; width:14px; height:14px; border-radius:50%;
+      border:2px solid var(--color-border-bright); border-top-color:var(--color-indigo);
+      animation:apexSpin .7s linear infinite; flex-shrink:0;
+    }
+
+    /* Fields (Gemini key, proxy) */
     .sv-field { display:flex; flex-direction:column; gap:5px; position:relative; }
     .sv-label { font-size:12px; font-weight:650; color:var(--color-ink-dim); }
+    .sv-mono { font-family:var(--font-mono); font-size:12.5px; }
 
-    /* Key input + eye toggle */
     .sv-key-input { padding-right:36px; }
     .sv-show-key {
       position:absolute; right:0; bottom:0;
@@ -294,34 +427,56 @@ function injectStyles() {
     }
     .sv-show-key:hover { color:var(--color-ink); background:transparent; }
 
-    /* Actions row */
     .sv-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:2px; }
-    .sv-save { min-width:72px; }
-    .sv-test { font-size:13px; }
 
-    /* Test result chip */
-    .sv-test-result { display:inline-flex; margin-top:4px; }
-
-    /* Options link */
-    .sv-options { font-size:13px; gap:6px; }
-
-    /* Busy spinner */
-    @keyframes sv-spin { to { transform:rotate(360deg); } }
-    .sv-spin {
-      display:inline-block; width:14px; height:14px; border-radius:50%;
-      border:2px solid currentColor; border-top-color:transparent;
-      animation:sv-spin 0.7s linear infinite;
+    .sv-open-item {
+      display:inline-block; font-family:var(--font-mono); font-size:9.5px; font-weight:600;
+      letter-spacing:.03em; color:var(--color-ink-faint); background:var(--color-surface-2);
+      border:1px solid var(--color-border); border-radius:4px; padding:1px 5px; vertical-align:1px;
     }
 
-    /* Shake for empty URL */
-    @keyframes sv-shake {
-      0%,100% { transform:translateX(0); }
-      20%      { transform:translateX(-5px); }
-      40%      { transform:translateX(5px); }
-      60%      { transform:translateX(-3px); }
-      80%      { transform:translateX(3px); }
+    /* Advanced <details> */
+    .sv-advanced { padding:4px 0 8px; }
+    .sv-advanced-summary {
+      cursor:pointer; list-style:none; font-size:13px; font-weight:700; color:var(--color-ink);
+      display:flex; align-items:center; gap:6px; padding:4px 0;
     }
-    .sv-shake { animation:sv-shake 0.3s ease-out; }
+    .sv-advanced-summary::-webkit-details-marker { display:none; }
+    .sv-advanced-summary::before {
+      content:""; width:0; height:0; flex-shrink:0;
+      border-left:4px solid var(--color-ink-faint); border-top:4px solid transparent; border-bottom:4px solid transparent;
+      transition:transform var(--motion-fast);
+    }
+    .sv-advanced[open] .sv-advanced-summary::before { transform:rotate(90deg); }
+    .sv-advanced-body { display:flex; flex-direction:column; gap:14px; padding-top:10px; }
+
+    /* Toggle switch (sandbox) */
+    .sv-toggle-row { display:flex; align-items:center; gap:12px; }
+    .sv-toggle-copy { flex:1; min-width:0; }
+    .sv-toggle-title { margin:0; font-size:12.5px; font-weight:600; color:var(--color-ink); }
+    .sv-toggle-sub { margin:2px 0 0; font-size:11px; color:var(--color-ink-dim); line-height:1.4; }
+    .sv-toggle { position:relative; display:inline-flex; flex-shrink:0; cursor:pointer; }
+    .sv-toggle input {
+      position:absolute; inset:0; margin:0; opacity:0; cursor:pointer;
+    }
+    .sv-toggle-track {
+      width:40px; height:24px; border-radius:9999px; background:var(--color-surface-3);
+      border:1px solid var(--color-border-bright); position:relative; transition:background var(--motion-fast);
+    }
+    .sv-toggle-thumb {
+      position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%;
+      background:var(--color-surface); box-shadow:var(--shadow); transition:transform var(--motion-fast);
+    }
+    .sv-toggle input:checked + .sv-toggle-track { background:var(--color-accent); border-color:transparent; }
+    .sv-toggle input:checked + .sv-toggle-track .sv-toggle-thumb { transform:translateX(16px); }
+    .sv-toggle input:focus-visible + .sv-toggle-track { outline:2px solid var(--color-indigo); outline-offset:2px; }
+
+    /* Inline hint (sandbox reconnect prompt) */
+    .sv-hint {
+      margin:0; padding:8px 10px; font-size:11px; line-height:1.5; color:var(--color-ink-dim);
+      background:var(--tint-amber); border-radius:8px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+    }
+    .sv-hint-btn { height:24px; min-height:24px; padding:0 10px; font-size:11px; }
   `;
 
   const style = document.createElement("style");
