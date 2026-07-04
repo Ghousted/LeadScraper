@@ -417,6 +417,17 @@ textarea.input { height: auto; min-height: 72px; padding-top: 10px; padding-bott
   transition: color var(--motion-fast), background var(--motion-fast);
 }
 .rail-item svg { width: 20px; height: 20px; }
+/* Icon-only rail (per design): labels stay in the DOM for screen readers +
+   as the accessible name, but are visually hidden. Tooltips come from title=. */
+.rail-item span {
+  position: absolute;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 .rail-item:hover { color: var(--color-ink-dim); background: var(--color-surface-3); }
 .rail-item:focus-visible { outline: 2px solid var(--color-indigo); outline-offset: -2px; }
 .rail-item.active {

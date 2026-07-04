@@ -97,7 +97,7 @@ export function mount(rootEl) {
           Refresh
         </button>
       </div>
-      <div class="lv-body" id="lvBody"></div>
+      <div class="lv-body apx-texture" id="lvBody"></div>
     </div>
   `;
 

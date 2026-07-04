@@ -131,7 +131,7 @@ const SUGGESTIONS = [
 export function mount(rootEl) {
   rootEl.innerHTML = `
     <div class="chat">
-      <div class="chat-thread" id="chatThread" aria-live="polite"></div>
+      <div class="chat-thread apx-texture" id="chatThread" aria-live="polite"></div>
       <div class="chat-compose apx-composer">
         <div class="chat-palette" id="chatPalette" role="listbox" aria-label="Slash commands"></div>
         <div class="chat-chip-row" id="chatChipRow"></div>

@@ -145,6 +145,10 @@ export function showView(name) {
     btn.tabIndex = on ? 0 : -1;
   });
 
+  // Header current-view suffix, e.g. "Apex Sales · Harvest" (per design).
+  const vn = document.getElementById("viewName");
+  if (vn) vn.textContent = name.charAt(0).toUpperCase() + name.slice(1);
+
   // Show the target view, hide the rest.
   const target = ensureViewEl(name);
   for (const [n, el] of Object.entries(viewEls)) {

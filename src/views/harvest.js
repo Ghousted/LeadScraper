@@ -68,7 +68,7 @@ export function mount(rootEl) {
     <div class="hv">
 
       <!-- Scrollable content area -->
-      <div class="hv-body" id="hvBody">
+      <div class="hv-body apx-texture" id="hvBody">
 
         <!-- New search composer -->
         <section class="hv-section">

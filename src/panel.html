@@ -27,7 +27,10 @@
     background: var(--color-surface);
   }
   header img { width: 26px; height: 26px; object-fit: contain; flex-shrink: 0; }
-  header h1 { flex: 1; min-width: 0; font-size: 15px; }
+  header h1 { flex: 1; min-width: 0; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* Current-view suffix in the header, e.g. "Apex Sales · Harvest" (per design). */
+  .view-name { color: var(--color-ink-faint); font-weight: 400; }
+  .view-name:not(:empty)::before { content: "·"; margin: 0 5px; }
   #conn { flex-shrink: 0; }
 
   #body {
@@ -60,7 +63,7 @@
   <div id="shell">
     <header>
       <img src="logo.png" alt="Apex Sales" />
-      <h1>Apex Sales</h1>
+      <h1>Apex Sales<span id="viewName" class="view-name"></span></h1>
       <div id="conn" class="conn" title="Connection status">Checking…</div>
     </header>
 
@@ -75,15 +78,15 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           <span>Chat</span>
         </button>
-        <button class="rail-item" data-view="harvest" type="button" role="tab">
+        <button class="rail-item" data-view="harvest" type="button" role="tab" title="Harvest">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/></svg>
           <span>Harvest</span>
         </button>
-        <button class="rail-item" data-view="leads" type="button" role="tab">
+        <button class="rail-item" data-view="leads" type="button" role="tab" title="Leads">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span>Leads</span>
         </button>
-        <button class="rail-item" data-view="settings" type="button" role="tab">
+        <button class="rail-item" data-view="settings" type="button" role="tab" title="Settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>Settings</span>
         </button>
