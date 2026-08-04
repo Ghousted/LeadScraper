@@ -5,3 +5,5 @@ node_modules/
 # Internal planning artifacts + design source (not part of the shipped extension)
 docs/superpowers/
 Extension Design/
+HANDOFF.md
+.claude

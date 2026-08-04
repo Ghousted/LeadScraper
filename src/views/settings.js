@@ -17,22 +17,23 @@
 // onChange() fires on every connect/disconnect and recomputes the header
 // connection dot from hubspot.isConnected() || salesforce.isConnected().
 //
-// Gemini key: stored locally under STORAGE.geminiKey via chrome.storage.local
-// — never sent anywhere except Gemini API calls (src/lib/gemini.js).
+// AI provider: pick Gemini / OpenAI / Anthropic. The active provider + per-
+// provider model live under STORAGE.settings ({ aiProvider, aiModels }); each
+// provider's key lives under its own storage key (geminiKey/openaiKey/
+// anthropicKey) and is only ever sent to that provider (src/lib/ai.js).
 //
-// Advanced settings live under STORAGE.settings as { sfSandbox, proxyOrigin,
-// geminiModel } (geminiModel is read/written elsewhere, so saves here merge
-// rather than clobber). Toggling the Salesforce sandbox only takes effect on
+// Advanced settings live under STORAGE.settings as { sfSandbox, proxyOrigin }
+// (saves merge rather than clobber the AI keys). Toggling the Salesforce sandbox only takes effect on
 // the *next* OAuth connect — an inline hint prompts reconnecting.
 //
 // Conforms to the view contract (see panel.js): export mount(rootEl) +
 // onShow(); scoped styles injected once, guarded by stylesInjected.
 // ============================================================================
 
-import { toast, setConn, showView } from "../panel.js";
+import { toast, setConn, showView, confirmAction } from "../panel.js";
 import * as hubspot from "../lib/hubspot.js";
 import * as salesforce from "../lib/salesforce.js";
-import { STORAGE, proxyOrigin } from "../lib/config.js";
+import { STORAGE, proxyOrigin, PROVIDERS, aiKey, aiModel } from "../lib/config.js";
 import { getThemePref, setThemePref } from "../lib/theme.js";
 
 // ---------------------------------------------------------------------------
@@ -110,30 +111,55 @@ export function mount(rootEl) {
 
         <div class="sv-divider"></div>
 
-        <div class="sv-section">
-          <h2 class="sv-heading">Gemini</h2>
-          <p class="sv-desc">Powers Apex's AI chat, summaries and lead scoring. Stored locally — only sent to Google's Gemini API when you use AI features.</p>
+        <details class="sv-advanced" id="svAiProvider">
+          <summary class="sv-advanced-summary">AI provider</summary>
+          <div class="sv-advanced-body">
+            <p class="sv-desc">Powers Apex's chat, summaries and lead scoring. Pick a provider and bring your own key — it's stored locally and only sent to that provider.</p>
 
-          <div class="sv-field">
-            <label class="sv-label" for="svGeminiKey">Gemini API key</label>
-            <input
-              id="svGeminiKey"
-              class="input sv-key-input"
-              type="password"
-              placeholder="AIza…"
-              spellcheck="false"
-              autocomplete="off"
-            />
-            <button type="button" class="sv-show-key btn btn-ghost" id="svGeminiShowKey" aria-label="Toggle key visibility">
-              <svg id="svGeminiEyeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="16" height="16">${EYE_OPEN}</svg>
-            </button>
-          </div>
+            <div class="sv-field">
+              <label class="sv-label" for="svProvider">Provider</label>
+              <select id="svProvider" class="input">
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic (Claude)</option>
+              </select>
+            </div>
 
-          <div class="sv-actions">
-            <button type="button" class="btn btn-accent" id="svGeminiSave">Save</button>
-            <button type="button" class="btn btn-ghost" id="svOpenChat">Open Chat →</button>
+            <div class="sv-field">
+              <label class="sv-label" for="svAiKey" id="svKeyLabel">API key</label>
+              <input
+                id="svAiKey"
+                class="input sv-key-input"
+                type="password"
+                placeholder=""
+                spellcheck="false"
+                autocomplete="off"
+              />
+              <button type="button" class="sv-show-key btn btn-ghost" id="svShowKey" aria-label="Toggle key visibility">
+                <svg id="svEyeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" width="16" height="16">${EYE_OPEN}</svg>
+              </button>
+            </div>
+            <p class="sv-desc sv-desc-tight">Get a key from <a id="svKeyLink" href="#" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline">the provider console</a>.</p>
+
+            <div class="sv-field">
+              <label class="sv-label" for="svModel">Model</label>
+              <input
+                id="svModel"
+                class="input sv-mono"
+                type="text"
+                list="svModelList"
+                spellcheck="false"
+                autocomplete="off"
+              />
+              <datalist id="svModelList"></datalist>
+            </div>
+
+            <div class="sv-actions">
+              <button type="button" class="btn btn-accent" id="svAiSave">Save</button>
+              <button type="button" class="btn btn-ghost" id="svOpenChat">Open Chat →</button>
+            </div>
           </div>
-        </div>
+        </details>
 
         <div class="sv-divider"></div>
 
@@ -198,10 +224,15 @@ export function mount(rootEl) {
   els = {
     ccHub: rootEl.querySelector("#ccHub"),
     ccSf: rootEl.querySelector("#ccSf"),
-    geminiKey: rootEl.querySelector("#svGeminiKey"),
-    geminiShowKey: rootEl.querySelector("#svGeminiShowKey"),
-    geminiEyeIcon: rootEl.querySelector("#svGeminiEyeIcon"),
-    geminiSave: rootEl.querySelector("#svGeminiSave"),
+    provider: rootEl.querySelector("#svProvider"),
+    aiKeyInput: rootEl.querySelector("#svAiKey"),
+    keyLabel: rootEl.querySelector("#svKeyLabel"),
+    showKey: rootEl.querySelector("#svShowKey"),
+    eyeIcon: rootEl.querySelector("#svEyeIcon"),
+    keyLink: rootEl.querySelector("#svKeyLink"),
+    model: rootEl.querySelector("#svModel"),
+    modelList: rootEl.querySelector("#svModelList"),
+    aiSave: rootEl.querySelector("#svAiSave"),
     openChat: rootEl.querySelector("#svOpenChat"),
     sandbox: rootEl.querySelector("#svSfSandbox"),
     sandboxHint: rootEl.querySelector("#svSandboxHint"),
@@ -226,13 +257,15 @@ export function mount(rootEl) {
   });
   refreshConn();
 
-  // --- Gemini key --------------------------------------------------------
-  els.geminiSave.addEventListener("click", handleGeminiSave);
-  els.geminiKey.addEventListener("keydown", (e) => { if (e.key === "Enter") handleGeminiSave(); });
-  els.geminiShowKey.addEventListener("click", () => {
-    const isPass = els.geminiKey.type === "password";
-    els.geminiKey.type = isPass ? "text" : "password";
-    els.geminiEyeIcon.innerHTML = isPass ? EYE_OFF : EYE_OPEN;
+  // --- AI provider -------------------------------------------------------
+  els.provider.addEventListener("change", syncProviderFields);
+  els.aiSave.addEventListener("click", handleAiSave);
+  els.aiKeyInput.addEventListener("keydown", (e) => { if (e.key === "Enter") handleAiSave(); });
+  els.model.addEventListener("keydown", (e) => { if (e.key === "Enter") handleAiSave(); });
+  els.showKey.addEventListener("click", () => {
+    const isPass = els.aiKeyInput.type === "password";
+    els.aiKeyInput.type = isPass ? "text" : "password";
+    els.eyeIcon.innerHTML = isPass ? EYE_OFF : EYE_OPEN;
   });
   els.openChat.addEventListener("click", () => showView("chat"));
 
@@ -253,16 +286,15 @@ export function mount(rootEl) {
 export async function onShow() {
   if (!els) return;
 
-  const [keyRow, settingsRow, effectiveProxy, themePref] = await Promise.all([
-    chrome.storage.local.get(STORAGE.geminiKey),
+  const [settingsRow, effectiveProxy, themePref] = await Promise.all([
     chrome.storage.local.get(STORAGE.settings),
     proxyOrigin(),
     getThemePref(),
   ]);
 
-  els.geminiKey.value = keyRow[STORAGE.geminiKey] || "";
-
   const settings = settingsRow[STORAGE.settings] || {};
+  els.provider.value = settings.aiProvider && PROVIDERS[settings.aiProvider] ? settings.aiProvider : "gemini";
+  await syncProviderFields();
   els.sandbox.checked = !!settings.sfSandbox;
   els.proxy.value = settings.proxyOrigin || "";
   els.proxy.placeholder = effectiveProxy;
@@ -318,9 +350,18 @@ function connectCard({ el, api, name, copy, onChange }) {
       }
     });
     ctrl.querySelector(".cc-disconnect")?.addEventListener("click", async () => {
+      // Reconnecting means a full OAuth round-trip, so this is not the one-click
+      // undo the icon implies.
+      const ok = await confirmAction({
+        title: `Disconnect ${name}?`,
+        body: `Captured leads stay where they are. You'll need to sign in to ${name} again to sync anything new.`,
+        confirmLabel: "Disconnect",
+      });
+      if (!ok) return;
       await api.disconnect();
       render("idle");
       onChange?.();
+      toast(`${name} disconnected`, "info");
     });
   }
 
@@ -343,11 +384,53 @@ async function refreshConn() {
 // Gemini key save
 // ---------------------------------------------------------------------------
 
-async function handleGeminiSave() {
+// Repopulate the key + model fields (label, link, placeholder, suggestions) for
+// whichever provider is selected in the dropdown. Does NOT change the active
+// provider — that only commits on Save.
+async function syncProviderFields() {
   if (!els) return;
-  const key = els.geminiKey.value.trim();
-  await chrome.storage.local.set({ [STORAGE.geminiKey]: key });
-  toast(key ? "Gemini key saved" : "Gemini key cleared", "ok");
+  const p = els.provider.value;
+  const meta = PROVIDERS[p];
+  els.keyLabel.textContent = `${meta.label} API key`;
+  els.aiKeyInput.placeholder = p === "gemini" ? "AIza…" : p === "openai" ? "sk-…" : "sk-ant-…";
+  els.keyLink.href = meta.keyUrl;
+  els.keyLink.textContent = meta.keyUrl.replace(/^https?:\/\//, "");
+  els.modelList.innerHTML = meta.models.map((m) => `<option value="${m}"></option>`).join("");
+  els.model.placeholder = meta.defaultModel;
+  const [key, model] = await Promise.all([aiKey(p), aiModel(p)]);
+  els.aiKeyInput.value = key;
+  els.model.value = model;
+}
+
+// Save the selected provider's key + model AND make it the active provider.
+async function handleAiSave() {
+  if (!els) return;
+  const p = els.provider.value;
+  const meta = PROVIDERS[p];
+  const key = els.aiKeyInput.value.trim();
+
+  // Saving an EMPTY field over a stored key deletes it, which doesn't read like a
+  // "Save" at all — that one needs asking. A normal save doesn't.
+  if (!key && await aiKey(p)) {
+    const ok = await confirmAction({
+      title: `Remove your ${meta.label} key?`,
+      body: "Saving with the field empty deletes the stored key. Chat and group ranking stop working until you add it again.",
+      confirmLabel: "Remove key",
+    });
+    if (!ok) {
+      els.aiKeyInput.value = await aiKey(p); // put the key back in the field
+      return;
+    }
+  }
+
+  const model = els.model.value.trim() || meta.defaultModel;
+  const settings = await readSettings();
+  const aiModels = { ...(settings.aiModels || {}), [p]: model };
+  await chrome.storage.local.set({
+    [meta.keyStorage]: key,
+    [STORAGE.settings]: { ...settings, aiProvider: p, aiModels },
+  });
+  toast(key ? `${meta.label} key saved` : `${meta.label} key cleared`, "ok");
 }
 
 // ---------------------------------------------------------------------------

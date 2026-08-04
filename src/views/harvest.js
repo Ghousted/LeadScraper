@@ -25,6 +25,7 @@
 import { toast, showReconnect, showView, handleReconnect } from "../panel.js";
 import { captureFromTab, captureLead, personFromContext } from "../lib/capture-crm.js";
 import { buildTargetUrls } from "../lib/targets.js";
+import { generateSearchQueries, AIError } from "../lib/ai.js";
 import * as hubspot from "../lib/hubspot.js";
 import * as salesforce from "../lib/salesforce.js";
 import * as leadstore from "../lib/leadstore.js";
@@ -50,6 +51,10 @@ let paused = false;
 /** Draft is restored once per panel session, not on every tab switch. */
 let restored = false;
 
+/** AI-generated search plan awaiting the user's approval (see onRun → onApprove). */
+let plannedQueries = [];
+let plannedTargetUrls = [];
+
 /** Cached element refs — populated in mount(). */
 let els = null;
 
@@ -70,86 +75,12 @@ export function mount(rootEl) {
       <!-- Scrollable content area -->
       <div class="hv-body apx-texture" id="hvBody">
 
-        <!-- New search composer -->
-        <section class="hv-section">
-          <div class="hv-section-label">New search</div>
-          <div class="hv-new-form" id="hvNewForm">
-
-            <!-- Goal -->
-            <div class="hv-field">
-              <label class="hv-label" for="hvGoal">Who you're looking for</label>
-              <textarea
-                id="hvGoal"
-                class="input hv-goal-input"
-                rows="2"
-                placeholder="e.g. VP / Head of Marketing at Series C+ SaaS"
-              ></textarea>
-            </div>
-
-            <!-- Platform segmented control -->
-            <div class="hv-field">
-              <div class="hv-label">Platform</div>
-              <div class="hv-seg" role="group" aria-label="Platform">
-                <button type="button" class="hv-seg-btn" data-type="public" aria-pressed="false">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                  Public
-                </button>
-                <button type="button" class="hv-seg-btn hv-seg-active" data-type="linkedin" aria-pressed="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="#0A66C2" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 01-2.063-2.065 2.064 2.064 0 112.063 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg>
-                  LinkedIn
-                </button>
-                <button type="button" class="hv-seg-btn" data-type="facebook" aria-pressed="false">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="#0866FF" aria-hidden="true"><path d="M9.101 23.691v-7.98H6.627v-3.667h2.474v-1.58c0-4.085 1.848-5.978 5.858-5.978.401 0 .955.042 1.468.103a8.68 8.68 0 0 1 1.141.195v3.325a8.623 8.623 0 0 0-.653-.036 26.805 26.805 0 0 0-.733-.009c-.707 0-1.259.096-1.675.309a1.686 1.686 0 0 0-.679.622c-.258.42-.374.995-.374 1.752v1.297h3.919l-.386 2.103-.287 1.564h-3.246v8.245C19.396 23.238 24 18.179 24 12.044c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.628 3.874 10.35 9.101 11.647Z"/></svg>
-                  Facebook
-                </button>
-              </div>
-            </div>
-
-            <!-- Keywords -->
-            <div class="hv-field">
-              <label class="hv-label" for="hvKeywords">Keywords <span class="hv-hint-inline">(comma-separated)</span></label>
-              <input
-                id="hvKeywords"
-                class="input"
-                type="text"
-                placeholder="attribution, RevOps, pipeline"
-              />
-            </div>
-
-            <!-- Facebook target group URLs (revealed only when facebook selected) -->
-            <div class="hv-field" id="hvTargetsRow" style="display:none">
-              <div class="hv-label">Target groups <span class="hv-hint-inline">(optional)</span></div>
-              <p class="hv-hint">Keywords above search all of Facebook. Add group or search URLs to focus on specific communities.</p>
-              <div id="hvTargetList"></div>
-              <button type="button" id="hvAddTarget" class="btn hv-add-url-btn">＋ Add group URL</button>
-            </div>
-          </div>
-        </section>
-
-        <!-- Actions -->
-        <div class="hv-actions">
-          <button id="hvCapture" class="btn btn-accent hv-run-btn" type="button">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
-            Capture this page
-          </button>
-          <div class="hv-actions-row">
-            <button id="hvRun" class="btn" type="button">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-              Start harvest
-            </button>
-            <button id="hvPause" class="btn" type="button" style="display:none">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
-              Pause
-            </button>
-            <button id="hvStop" class="btn hv-stop-btn" type="button" style="display:none">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-              Stop
-            </button>
-          </div>
-        </div>
-
-        <!-- Status / errors -->
-        <div id="hvStatus" class="hv-status" role="status" aria-live="polite" style="display:none"></div>
+        <!-- New search launcher -->
+        <button id="hvNewSearch" class="btn btn-accent hv-new-search" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          New search
+        </button>
+        <p class="hv-launch-hint">Harvest fresh leads from LinkedIn or Facebook, or capture the page you're on.</p>
 
         <!-- Review affordance (shown after a capture/run stores > 0) -->
         <button id="hvReviewLink" class="hv-review-link" type="button" style="display:none"></button>
@@ -171,9 +102,116 @@ export function mount(rootEl) {
           <span class="hv-run-dot" id="hvRunDot"></span>
           <span class="hv-run-text" id="hvRunText"></span>
           <span class="hv-run-count" id="hvRunCount"></span>
+          <div class="hv-run-controls">
+            <button id="hvPause" class="btn" type="button" style="display:none">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+              Pause
+            </button>
+            <button id="hvStop" class="btn hv-stop-btn" type="button" style="display:none">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              Stop
+            </button>
+            <button id="hvDismiss" class="btn hv-dismiss-btn" type="button" style="display:none" aria-label="Dismiss run summary">Clear</button>
+          </div>
         </div>
         <div class="hv-crm-sync" id="hvCrmSync" style="display:none"></div>
         <div class="hv-status-history" id="hvStatusHistory"></div>
+      </div>
+
+      <!-- New search modal (bottom sheet) -->
+      <div class="hv-modal-overlay" id="hvModal" hidden>
+        <div class="hv-modal" role="dialog" aria-modal="true" aria-label="New search">
+          <div class="hv-modal-head">
+            <h2 class="hv-modal-title">New search</h2>
+            <button class="hv-modal-close" id="hvModalClose" type="button" aria-label="Close">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+
+          <div class="hv-modal-body">
+            <!-- New search composer -->
+            <div class="hv-new-form" id="hvNewForm">
+
+              <!-- Goal -->
+              <div class="hv-field">
+                <label class="hv-label" for="hvGoal">Who you're looking for</label>
+                <textarea
+                  id="hvGoal"
+                  class="input hv-goal-input"
+                  rows="2"
+                  placeholder="e.g. VP / Head of Marketing at Series C+ SaaS"
+                ></textarea>
+              </div>
+
+              <!-- Platform segmented control -->
+              <div class="hv-field">
+                <div class="hv-label">Platform</div>
+                <div class="hv-seg" role="group" aria-label="Platform">
+                  <button type="button" class="hv-seg-btn" data-type="public" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                    Public
+                  </button>
+                  <button type="button" class="hv-seg-btn hv-seg-active" data-type="linkedin" aria-pressed="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="#0A66C2" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 01-2.063-2.065 2.064 2.064 0 112.063 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg>
+                    LinkedIn
+                  </button>
+                  <button type="button" class="hv-seg-btn" data-type="facebook" aria-pressed="false">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="#0866FF" aria-hidden="true"><path d="M9.101 23.691v-7.98H6.627v-3.667h2.474v-1.58c0-4.085 1.848-5.978 5.858-5.978.401 0 .955.042 1.468.103a8.68 8.68 0 0 1 1.141.195v3.325a8.623 8.623 0 0 0-.653-.036 26.805 26.805 0 0 0-.733-.009c-.707 0-1.259.096-1.675.309a1.686 1.686 0 0 0-.679.622c-.258.42-.374.995-.374 1.752v1.297h3.919l-.386 2.103-.287 1.564h-3.246v8.245C19.396 23.238 24 18.179 24 12.044c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.628 3.874 10.35 9.101 11.647Z"/></svg>
+                    Facebook
+                  </button>
+                </div>
+              </div>
+
+              <!-- Keywords -->
+              <div class="hv-field">
+                <label class="hv-label" for="hvKeywords">Keywords <span class="hv-hint-inline">(comma-separated)</span></label>
+                <input
+                  id="hvKeywords"
+                  class="input"
+                  type="text"
+                  placeholder="attribution, RevOps, pipeline"
+                />
+              </div>
+
+              <!-- Facebook target group URLs (revealed only when facebook selected) -->
+              <div class="hv-field" id="hvTargetsRow" style="display:none">
+                <div class="hv-label">Target groups <span class="hv-hint-inline">(optional)</span></div>
+                <p class="hv-hint">Keywords above search all of Facebook. Add group or search URLs to focus on specific communities.</p>
+                <div id="hvTargetList"></div>
+                <button type="button" id="hvAddTarget" class="btn hv-add-url-btn">＋ Add group URL</button>
+              </div>
+            </div>
+
+            <!-- Search plan (AI-generated) awaiting approval -->
+            <div id="hvPlan" class="hv-plan" style="display:none">
+              <p class="hv-plan-intro">Here's what I'll search — edit, remove, or add any:</p>
+              <div id="hvPlanList" class="hv-plan-list"></div>
+              <p class="hv-hint">Not quite right? Go back and tweak your description or keywords.</p>
+            </div>
+
+            <!-- Status / errors -->
+            <div id="hvStatus" class="hv-status" role="status" aria-live="polite" style="display:none"></div>
+          </div>
+
+          <div class="hv-modal-actions">
+            <button id="hvRun" class="btn btn-accent" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/></svg>
+              Review search
+            </button>
+            <button id="hvCapture" class="btn" type="button">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+              Capture this page
+            </button>
+            <button id="hvApprove" class="btn btn-accent" type="button" style="display:none">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+              Start harvest
+            </button>
+            <button id="hvBack" class="btn" type="button" style="display:none">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+              Back
+            </button>
+          </div>
+        </div>
       </div>
 
     </div><!-- /.hv -->
@@ -181,7 +219,14 @@ export function mount(rootEl) {
 
   els = {
     body: rootEl.querySelector("#hvBody"),
+    newSearch: rootEl.querySelector("#hvNewSearch"),
+    modal: rootEl.querySelector("#hvModal"),
+    modalClose: rootEl.querySelector("#hvModalClose"),
     newForm: rootEl.querySelector("#hvNewForm"),
+    plan: rootEl.querySelector("#hvPlan"),
+    planList: rootEl.querySelector("#hvPlanList"),
+    approve: rootEl.querySelector("#hvApprove"),
+    back: rootEl.querySelector("#hvBack"),
     goal: rootEl.querySelector("#hvGoal"),
     keywords: rootEl.querySelector("#hvKeywords"),
     targetsRow: rootEl.querySelector("#hvTargetsRow"),
@@ -191,6 +236,7 @@ export function mount(rootEl) {
     run: rootEl.querySelector("#hvRun"),
     pause: rootEl.querySelector("#hvPause"),
     stop: rootEl.querySelector("#hvStop"),
+    dismiss: rootEl.querySelector("#hvDismiss"),
     statusEl: rootEl.querySelector("#hvStatus"),
     reviewLink: rootEl.querySelector("#hvReviewLink"),
     recentSection: rootEl.querySelector("#hvRecentSection"),
@@ -221,14 +267,57 @@ export function mount(rootEl) {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); els.run.click(); }
   });
 
+  // New-search modal open/close
+  els.newSearch.addEventListener("click", openModal);
+  els.modalClose.addEventListener("click", closeModal);
+  els.modal.addEventListener("click", (e) => { if (e.target === els.modal) closeModal(); });
+
   // Action buttons
   els.capture.addEventListener("click", onCapture);
   els.run.addEventListener("click", onRun);
+  els.approve.addEventListener("click", onApprove);
+  els.back.addEventListener("click", () => setModalStep("form"));
   els.pause.addEventListener("click", onPause);
   els.stop.addEventListener("click", onStop);
+  els.dismiss.addEventListener("click", hideProgressShell);
   els.reviewLink.addEventListener("click", () => showView("leads"));
 
   updateRunLabel();
+}
+
+// ---------------------------------------------------------------------------
+// New-search modal
+// ---------------------------------------------------------------------------
+
+function openModal() {
+  if (!els?.modal || runActive) return;
+  setModalStep("form"); // always start on the composer
+  els.modal.hidden = false;
+  document.addEventListener("keydown", onModalKeydown);
+  setTimeout(() => els.goal?.focus(), 0);
+}
+
+/** Swap the modal between the composer ("form") and the AI search plan ("plan"). */
+function setModalStep(step) {
+  if (!els) return;
+  const onPlan = step === "plan";
+  els.newForm.style.display = onPlan ? "none" : "";
+  if (els.plan) els.plan.style.display = onPlan ? "" : "none";
+  els.run.style.display = onPlan ? "none" : "";
+  els.capture.style.display = onPlan ? "none" : "";
+  if (els.approve) els.approve.style.display = onPlan ? "" : "none";
+  if (els.back) els.back.style.display = onPlan ? "" : "none";
+  showStatus("");
+}
+
+function closeModal() {
+  if (!els?.modal) return;
+  els.modal.hidden = true;
+  document.removeEventListener("keydown", onModalKeydown);
+}
+
+function onModalKeydown(e) {
+  if (e.key === "Escape") closeModal();
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +457,7 @@ async function onCapture() {
     pushStatus(`Captured ${name}.`);
     showReview(1);
     await renderRecent();
+    closeModal(); // success — reveal the review link + Recent in the main view
   } catch (e) {
     const msg =
       e?.message === "no_person"
@@ -389,33 +479,139 @@ async function onCapture() {
 // Flow 2 — Target run: navigate + scrape each target, captureLead every post
 // ---------------------------------------------------------------------------
 
+// Step 1 of "Start harvest": read the composer, ask the AI to turn the goal +
+// keyword hints into concrete search queries, and show them for approval. The
+// user still explicitly starts the run on the plan screen (onApprove).
 async function onRun() {
   if (runActive) return;
   hideReview();
   showStatus("");
 
+  if (currentPlatform === "public") {
+    showStatus("Public search runs server-side — pick LinkedIn or Facebook to harvest locally.");
+    return;
+  }
+
+  const goal = (els.goal?.value || "").trim();
   const keywords = splitComma(els.keywords?.value || "");
   const targetUrls = getTargetUrls();
-  const urls = buildTargetUrls({ platform: currentPlatform, keywords, targetUrls });
 
+  if (!goal && !keywords.length && !targetUrls.length) {
+    showStatus("Describe who you're looking for, or add keywords.");
+    shake(els.goal);
+    return;
+  }
+
+  // Ask the AI for refined queries (skip when the user only gave explicit URLs).
+  let queries = [];
+  if (goal || keywords.length) {
+    setBusy(els.run, "Thinking…");
+    try {
+      queries = await generateSearchQueries({ goal, keywords, platform: currentPlatform });
+    } catch (e) {
+      // Only block if we can't fall back — otherwise use the raw keywords.
+      if (e instanceof AIError && e.kind === "missing_key" && !keywords.length) {
+        showStatus("Add an AI provider key in Settings, or add keywords to search directly.");
+        return; // finally still clears the busy state
+      }
+      queries = keywords; // fall back to the raw keywords on any AI failure
+    } finally {
+      clearBusy(els.run);
+    }
+  }
+  if (!queries.length) queries = keywords;
+
+  if (!queries.length && !targetUrls.length) {
+    showStatus("Couldn't build a search from that — add a few keywords.");
+    return;
+  }
+
+  plannedQueries = queries;
+  plannedTargetUrls = targetUrls;
+  renderPlan();
+  setModalStep("plan");
+}
+
+/** Render the approvable search plan as editable rows (edit inline / remove / add). */
+function renderPlan() {
+  if (!els?.planList) return;
+  els.planList.innerHTML = "";
+
+  plannedQueries.forEach((q, i) => {
+    const row = document.createElement("div");
+    row.className = "hv-plan-row";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "input hv-plan-input";
+    input.value = q;
+    input.placeholder = "search term";
+    input.addEventListener("input", () => { plannedQueries[i] = input.value; syncApprove(); });
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); addPlanRow(); } });
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "hv-plan-rm";
+    rm.setAttribute("aria-label", "Remove search term");
+    rm.textContent = "×";
+    rm.addEventListener("click", () => { plannedQueries.splice(i, 1); renderPlan(); });
+    row.append(input, rm);
+    els.planList.appendChild(row);
+  });
+
+  // Explicit target URLs (e.g. Facebook groups) — shown read-only.
+  plannedTargetUrls.forEach((u) => {
+    const row = document.createElement("div");
+    row.className = "hv-plan-row hv-plan-row-url";
+    const span = document.createElement("span");
+    span.className = "hv-plan-url";
+    span.textContent = u;
+    row.appendChild(span);
+    els.planList.appendChild(row);
+  });
+
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "hv-plan-add";
+  add.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> Add search term';
+  add.addEventListener("click", addPlanRow);
+  els.planList.appendChild(add);
+
+  syncApprove();
+}
+
+function addPlanRow() {
+  plannedQueries.push("");
+  renderPlan();
+  const inputs = els.planList.querySelectorAll(".hv-plan-input");
+  inputs[inputs.length - 1]?.focus();
+}
+
+/** Enable "Start harvest" only when at least one non-empty term/URL remains. */
+function syncApprove() {
+  if (!els?.approve) return;
+  const has = plannedQueries.some((q) => q.trim()) || plannedTargetUrls.length > 0;
+  els.approve.disabled = !has;
+}
+
+// Step 2: the user approved the plan — build the target URLs and run.
+async function onApprove() {
+  if (runActive) return;
+  const queries = plannedQueries.map((q) => q.trim()).filter(Boolean);
+  const urls = buildTargetUrls({ platform: currentPlatform, keywords: queries, targetUrls: plannedTargetUrls });
   if (!urls.length) {
-    const m =
-      currentPlatform === "public"
-        ? "Public search runs server-side — pick LinkedIn or Facebook to harvest locally."
-        : "Add keywords, or Facebook group/search URLs, to build a target list.";
-    showStatus(m);
-    shake(els.keywords);
+    showStatus("Keep at least one search term to run.");
     return;
   }
 
   const connected = await connectedProviders();
   if (!connected.length) {
     showStatus("Connect HubSpot or Salesforce in Settings first to store captured leads.");
+    closeModal();
     showReconnect("Connect a CRM to store captured leads");
     showView("settings");
     return;
   }
 
+  closeModal(); // run starts — progress + Pause/Stop take over the main view
   await runTargets(urls, currentPlatform, connected);
 }
 
@@ -490,18 +686,22 @@ async function runTargets(urls, platform, connected) {
     const doneText = runCancel
       ? `Stopped — ${stored} lead${stored === 1 ? "" : "s"} stored.`
       : `Done — ${stored} lead${stored === 1 ? "" : "s"} stored across ${total} target${total === 1 ? "" : "s"}.`;
+    // Clean finish: drop the verbose per-target log so only the summary remains
+    // (the summary lives in the status row, not duplicated in the history).
+    statusHistory = [];
+    renderStatusHistory();
     setRunText(doneText, runCancel ? "err" : "done");
-    pushStatus(doneText);
     setProgress(runCancel ? null : 100);
   } catch (err) {
-    const m = `Run failed — ${err?.message || "unexpected error"}.`;
-    setRunText(m, "err");
-    pushStatus(m);
+    // Keep the log on failure — the last few lines give context for the error.
+    setRunText(`Run failed — ${err?.message || "unexpected error"}.`, "err");
     setProgress(null);
   } finally {
     if (tab?.id != null) { try { await chrome.tabs.remove(tab.id); } catch { /* tab may be gone */ } }
     setRunActive(false);
     setRunCount(stored);
+    setCrmSync(connected, true); // switch "Syncing…" → "Synced" now the run is over
+    showRunDismiss();            // let the user clear the finished summary
     if (stored > 0) {
       toast(`${stored} lead${stored === 1 ? "" : "s"} captured`, "ok");
       showReview(stored);
@@ -570,17 +770,22 @@ function setRunActive(active) {
     // progress bar during a run (two-spot accent rule).
     els.run.classList.remove("btn-accent");
     els.capture.disabled = true;
+    if (els.newSearch) els.newSearch.disabled = true; // can't open a new search mid-run
     els.pause.style.display = "";
     els.pause.disabled = false;
     setPauseLabel(false);
     els.stop.style.display = "";
     els.stop.disabled = false;
+    if (els.dismiss) els.dismiss.style.display = "none"; // no dismiss while running
+    els.progressShell.classList.remove("hv-final"); // clear any prior run's summary state
     els.progressShell.style.display = "";
     setProgress(null); // indeterminate until first target
     els.progressBar.style.opacity = "0.4";
   } else {
     clearBusy(els.run);
+    els.run.classList.add("btn-accent"); // restore the primary accent for next time
     els.capture.disabled = false;
+    if (els.newSearch) els.newSearch.disabled = false;
     els.pause.style.display = "none";
     els.stop.style.display = "none";
     paused = false;
@@ -605,6 +810,8 @@ function setRunText(text, modifier = "") {
   if (els.runDot) {
     els.runDot.className = "hv-run-dot" + (modifier === "err" ? " err" : modifier === "done" ? " done" : "");
   }
+  // Final summary can wrap to its full text; live per-target lines stay 1-line.
+  if (els.progressShell) els.progressShell.classList.toggle("hv-final", modifier === "done" || modifier === "err");
 }
 
 function setProgress(pct) {
@@ -622,19 +829,39 @@ function setRunCount(stored) {
   if (els?.runCount) els.runCount.textContent = stored > 0 ? `${stored} stored` : "";
 }
 
-function setCrmSync(connected) {
+function setCrmSync(connected, done = false) {
   if (!els?.crmSync) return;
   if (!connected?.length) { els.crmSync.style.display = "none"; return; }
   // Brand dot: prefer HubSpot when both are connected (matches the leads badge rule).
   const dot = connected.includes("HubSpot") ? "#FF7A59" : "#00A1E0";
   els.crmSync.innerHTML = "";
   const d = document.createElement("span");
-  d.className = "hv-crm-dot";
+  d.className = "hv-crm-dot" + (done ? " done" : ""); // steady when done, pulsing while live
   d.style.background = dot;
   const t = document.createElement("span");
-  t.textContent = `Syncing to ${connected.join(" + ")} in real time`;
+  t.textContent = done
+    ? `Synced to ${connected.join(" + ")}`
+    : `Syncing to ${connected.join(" + ")} in real time`;
   els.crmSync.append(d, t);
   els.crmSync.style.display = "";
+}
+
+/** Reveal the "Clear" affordance once a run is finished. */
+function showRunDismiss() {
+  if (els?.dismiss) els.dismiss.style.display = "";
+}
+
+/** Tear down the finished progress strip → back to the clean launcher. */
+function hideProgressShell() {
+  if (!els) return;
+  if (els.progressShell) els.progressShell.style.display = "none";
+  if (els.dismiss) els.dismiss.style.display = "none";
+  if (els.crmSync) els.crmSync.style.display = "none";
+  statusHistory = [];
+  renderStatusHistory();
+  setRunText("");
+  setRunCount(0);
+  setProgress(null);
 }
 
 function pushStatus(text) {
@@ -802,11 +1029,143 @@ function injectStyles() {
   const css = `
     /* ---- Harvest view layout ---- */
     .hv {
+      position: relative;
       display: flex;
       flex-direction: column;
       height: 100%;
       min-height: 0;
     }
+
+    /* ---- New-search launcher ---- */
+    .hv-new-search {
+      width: 100%;
+      padding: 13px;
+      font-size: 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+    .hv-launch-hint {
+      margin: -8px 2px 0;
+      font-size: 12px;
+      color: var(--color-ink-faint);
+      line-height: 1.45;
+    }
+
+    /* ---- Run controls (in the progress strip) ---- */
+    .hv-run-controls { display: flex; gap: 6px; margin-left: auto; flex-shrink: 0; }
+    .hv-run-controls .btn { padding: 5px 10px; font-size: 12px; }
+
+    /* ---- New-search modal (bottom sheet) ---- */
+    .hv-modal-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 40;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      background: rgba(18, 20, 28, 0.42);
+      animation: hvFade var(--motion-fast) ease-out;
+    }
+    .hv-modal-overlay[hidden] { display: none; }
+    .hv-modal {
+      width: 100%;
+      /* Fixed height (sized for the tallest form) so switching platform doesn't
+         resize the sheet — the body just scrolls when content overflows. */
+      height: min(560px, 92%);
+      display: flex;
+      flex-direction: column;
+      background: var(--color-surface);
+      border: 1px solid var(--color-border);
+      border-bottom: 0;
+      border-top-left-radius: 18px;
+      border-top-right-radius: 18px;
+      box-shadow: var(--shadow-pop);
+      animation: hvSheetUp 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    .hv-modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 14px 11px;
+      border-bottom: 1px solid var(--color-border);
+      flex-shrink: 0;
+    }
+    .hv-modal-title { font-size: 15px; font-weight: 700; color: var(--color-ink); }
+    .hv-modal-close {
+      display: inline-flex;
+      padding: 5px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--color-ink-faint);
+      cursor: pointer;
+      transition: color var(--motion-fast), background var(--motion-fast);
+    }
+    .hv-modal-close:hover { color: var(--color-ink); background: var(--color-surface-2); }
+    .hv-modal-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .hv-modal-actions {
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px 14px 14px;
+      border-top: 1px solid var(--color-border);
+    }
+    .hv-modal-actions .btn {
+      width: 100%;
+      padding: 11px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+    }
+    @keyframes hvFade { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes hvSheetUp { from { transform: translateY(18px); } to { transform: translateY(0); } }
+    /* Inside the modal the sheet IS the card, so flatten the form's own card. */
+    .hv-modal .hv-new-form { padding: 0; background: transparent; border: 0; gap: 14px; }
+
+    /* ---- Search plan (approval step) ---- */
+    .hv-plan { display: flex; flex-direction: column; gap: 8px; }
+    .hv-plan-intro { font-size: 13px; font-weight: 600; color: var(--color-ink); margin: 0; line-height: 1.4; }
+    .hv-plan-list { display: flex; flex-direction: column; gap: 7px; margin: 2px 0; }
+    .hv-plan-row { display: flex; align-items: center; gap: 7px; }
+    .hv-plan-input { flex: 1; min-width: 0; }
+    .hv-plan-url {
+      flex: 1; min-width: 0;
+      padding: 8px 11px;
+      background: var(--color-surface-2);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-input);
+      font-family: var(--font-mono); font-size: 11.5px; word-break: break-all; color: var(--color-ink-dim);
+    }
+    .hv-plan-rm {
+      flex-shrink: 0; width: 30px; height: 30px; padding: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      border: 1px solid transparent; border-radius: var(--radius-input); background: transparent;
+      color: var(--color-ink-faint); font-size: 18px; line-height: 1; cursor: pointer;
+      transition: color var(--motion-fast), background var(--motion-fast);
+    }
+    .hv-plan-rm:hover { color: var(--color-danger); background: var(--color-surface-3); }
+    .hv-plan-add {
+      align-self: flex-start;
+      display: inline-flex; align-items: center; gap: 6px;
+      margin-top: 2px; padding: 7px 11px;
+      border: 1px dashed var(--color-border); border-radius: var(--radius-input);
+      background: transparent; color: var(--color-ink-dim);
+      font-size: 12px; font-weight: 600; cursor: pointer;
+      transition: color var(--motion-fast), border-color var(--motion-fast), background var(--motion-fast);
+    }
+    .hv-plan-add:hover { color: var(--color-ink); border-color: var(--color-ink-faint); background: var(--color-surface-2); }
     .hv-body {
       flex: 1;
       min-height: 0;
@@ -1059,6 +1418,9 @@ function injectStyles() {
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    /* On a finished run the summary is the point — let it wrap in full. */
+    .hv-progress-shell.hv-final .hv-run-text { white-space: normal; overflow: visible; }
+    .hv-progress-shell.hv-final .hv-run-status-row { align-items: flex-start; }
     .hv-run-count {
       font-size: 11px;
       font-weight: 600;
@@ -1078,7 +1440,15 @@ function injectStyles() {
       height: 7px;
       border-radius: 50%;
       flex-shrink: 0;
+      animation: hv-pulse 1.4s ease-in-out infinite;
     }
+    .hv-crm-dot.done { animation: none; } /* steady once the run is over */
+    .hv-dismiss-btn {
+      border-color: transparent;
+      background: transparent;
+      color: var(--color-ink-dim);
+    }
+    .hv-dismiss-btn:hover { color: var(--color-ink); background: var(--color-surface-2); }
     .hv-status-history {
       margin-top: 6px;
       display: flex;

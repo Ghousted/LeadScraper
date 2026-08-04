@@ -195,7 +195,7 @@ async function refreshChecklist() {
   );
 }
 
-/** A 1-token Gemini probe: the first delta (or a thrown GeminiError) proves the key. */
+/** A 1-token Gemini probe: the first delta (or a thrown AIError) proves the key. */
 async function geminiProbe() {
   const keyRow = await chrome.storage.local.get(STORAGE.geminiKey);
   const key = (keyRow[STORAGE.geminiKey] || "").trim();

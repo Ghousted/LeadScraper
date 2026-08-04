@@ -6,9 +6,9 @@ to `/api/capture` using your tenant ingest key; the server scores them.
 
 ## Install (unpacked)
 1. Chrome → `chrome://extensions` → enable **Developer mode**.
-2. **Load unpacked** → select the `extension/` folder.
+2. **Load unpacked** → select the repo root folder (the one containing `manifest.json`).
 3. Click the extension → **Settings**:
-   - **SalesOS URL**: e.g. `http://localhost:3000` (dev) or your deployed URL.
+   - **SalesOS URL**: e.g. `http://localhost:3001` (dev) or your deployed URL.
    - **Ingest key**: from SalesOS → Settings (the per-tenant key).
    - **Save & refresh searches**.
 
@@ -17,6 +17,26 @@ to `/api/capture` using your tenant ingest key; the server scores them.
 2. Log into a **dummy** LinkedIn/Facebook account and open a feed / search results / group.
 3. Open the extension, pick your search, click **Harvest this page**.
 4. It scrolls (throttled), extracts posts, and sends them. Review/approve in SalesOS.
+
+## Find groups
+Discover Facebook groups to post in yourself — a discovery tool, **not** a harvester
+(nothing is captured or sent to your CRM).
+1. Open the extension → **Groups** (side-panel rail).
+2. Describe the kind of groups (e.g. "Facebook groups with student organizations") and,
+   optionally, add keywords.
+3. **Find groups** → review/edit the AI-suggested Facebook group searches → **Search groups**.
+   (No AI key set? It searches your literal keywords instead.)
+4. A background tab runs each search on Facebook's group results, reading each group's
+   **name, member count, and Public/Private** badge.
+5. Browse the list, sort by size or filter by name, and **Open** any group in a new tab
+   to join and post. Your description + results persist between sessions.
+6. For the biggest groups it also opens each group's **About** page to pull a **possible
+   contact** (an email or website, when the group lists one — often blank).
+7. **Export CSV** downloads the list (name, members, public/private, possible contact,
+   page link) — opens directly in Excel/Sheets. **Clear** empties the results.
+
+Requires being logged into Facebook (use a throwaway account — see Guardrails). Read-only:
+it reads the public group-search results and never joins or posts for you.
 
 ## Autonomous run
 1. In SalesOS, create a **Behind-login (extension)** search with keywords and/or target URLs:

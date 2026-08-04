@@ -16,10 +16,16 @@
 //   Thread history persists to chrome.storage.local[STORAGE.chatThread].
 // ============================================================================
 
-import { toast, showView, handleReconnect } from "../panel.js";
-import { streamChat, GeminiError } from "../lib/gemini.js";
+import { toast, showView, handleReconnect, confirmAction } from "../panel.js";
+import { streamChat, AIError, planGroupSearch, generateGroupQueries, scoreGroups } from "../lib/ai.js";
+import { renderMarkdown } from "../lib/markdown.js";
 import { captureFromTab } from "../lib/capture-crm.js";
-import { STORAGE, geminiModel } from "../lib/config.js";
+import * as leadstore from "../lib/leadstore.js";
+import { buildGroupSearchUrls } from "../lib/targets.js";
+import { runGroupSearch } from "../lib/group-run.js";
+import { applyGroupFilters, fitRank } from "../lib/group-extract.js";
+import { toCsv } from "../lib/csv.js";
+import { STORAGE, aiProvider, aiKey } from "../lib/config.js";
 
 // ---------------------------------------------------------------------------
 // Inline icon SVGs (static markup — never interpolated with untrusted data).
@@ -50,8 +56,12 @@ let messages = [];
 let pageContext = null;
 /** True while a response is streaming (send is disabled). */
 let streaming = false;
-/** True once the context chip has been dismissed for this session. */
+/** True once the context chip has been dismissed — reset when the page changes. */
 let chipDismissed = false;
+/** URL the current pageContext was read from; a change re-enables the chip. */
+let lastContextUrl = "";
+/** Debounce handle so bursty tab/nav events collapse into one refresh. */
+let ctxTimer = null;
 /** Whether a Gemini key is currently stored (drives the empty state variant). */
 let keyPresent = false;
 
@@ -69,11 +79,17 @@ let els = null;
 const SLASH_COMMANDS = [
   {
     cmd: "/search",
-    desc: "Start a new lead harvest",
+    desc: "Find leads to capture, or groups to post in",
     tone: "amber",
     icon: SVG_MAG,
-    kind: "route",
-    run: () => showView("harvest"),
+    kind: "search-chooser", // asks leads-vs-groups, then routes (startSearchChooser)
+  },
+  {
+    cmd: "/groups",
+    desc: "Find Facebook groups to post in",
+    tone: "green",
+    icon: SVG_GLOBE,
+    kind: "groups", // runs the whole interview → search → results flow inline (startGroupFlow)
   },
   {
     cmd: "/add-lead",
@@ -97,15 +113,10 @@ const SLASH_COMMANDS = [
   },
   {
     cmd: "/outreach",
-    desc: "Draft a message in your voice",
+    desc: "Draft a message to a saved lead",
     tone: "amber",
     icon: SVG_PLANE,
-    kind: "prompt",
-    draft: true,
-    fill: (ctx) =>
-      ctx?.author
-        ? `Draft a short, warm outreach message to ${ctx.author}${ctx.headline ? ` (${ctx.headline})` : ""} about their post. Keep it under 60 words, in my voice, no fluff.`
-        : "Draft a short, warm outreach message in my voice — under 60 words, no fluff.",
+    kind: "outreach", // opens a lead picker first (startOutreach), then drafts with that lead's context
   },
   {
     cmd: "/find",
@@ -145,7 +156,13 @@ export function mount(rootEl) {
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
           </button>
         </div>
-        <div class="chat-kb-hint">Enter ↵ to send · Shift+Enter for a new line</div>
+        <div class="chat-kb-hint">
+          <button id="chatClear" class="chat-clear" type="button" title="Clear chat" aria-label="Clear chat" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
+            Clear
+          </button>
+          <span class="chat-kb-tip">Enter ↵ to send · Shift+Enter for a new line</span>
+        </div>
       </div>
     </div>
   `;
@@ -158,6 +175,7 @@ export function mount(rootEl) {
     chipRow: rootEl.querySelector("#chatChipRow"),
     input: rootEl.querySelector("#chatInput"),
     send: rootEl.querySelector("#chatSend"),
+    clear: rootEl.querySelector("#chatClear"),
   };
 
   // Auto-grow the textarea and refresh send-button state / palette on input.
@@ -169,6 +187,7 @@ export function mount(rootEl) {
 
   els.input.addEventListener("keydown", onInputKeydown);
   els.send.addEventListener("click", () => send());
+  els.clear.addEventListener("click", clearChat);
 
   // Restore a persisted thread + key presence, then render.
   restoreThread().then(async () => {
@@ -200,29 +219,54 @@ export function onShow() {
   });
 }
 
-// Re-read page context when the user switches tabs while the panel is open.
+// Keep the page context live as the user browses: tab switches, full page
+// loads, in-page SPA navigations (LinkedIn/X/Facebook fire onUpdated with a
+// changed `url` but no "complete"), and window focus changes all re-read it.
 if (typeof chrome !== "undefined" && chrome.tabs?.onActivated) {
-  chrome.tabs.onActivated.addListener(() => refreshPageContext());
+  chrome.tabs.onActivated.addListener(scheduleContextRefresh);
   chrome.tabs.onUpdated?.addListener((_id, info) => {
-    if (info.status === "complete") refreshPageContext();
+    if (info.status === "complete" || info.url) scheduleContextRefresh();
+  });
+  chrome.windows?.onFocusChanged?.addListener((winId) => {
+    if (winId !== chrome.windows.WINDOW_ID_NONE) scheduleContextRefresh();
   });
 }
 
-// Keep the empty state's key affordance in sync with Settings.
+// Live page context: the content script pushes fresh reads here as the user
+// scrolls a feed (posts change without a URL change). Trust only messages from
+// the tab they're actively viewing.
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (msg?.type !== "apex-page-context") return;
+    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+      if (!tab || sender.tab?.id !== tab.id) return;
+      const ctx = msg.context;
+      pageContext = ctx && (ctx.url || ctx.title) ? ctx : null;
+      lastContextUrl = ctx?.url || lastContextUrl;
+      renderChip();
+      if (els && !messages.length) render();
+    });
+  });
+}
+
+// Keep the empty state's key affordance in sync with Settings (active provider
+// switch or any provider key change).
 if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes[STORAGE.geminiKey]) refreshKeyState();
+    if (area !== "local") return;
+    if (changes[STORAGE.settings] || changes[STORAGE.geminiKey]
+      || changes[STORAGE.openaiKey] || changes[STORAGE.anthropicKey]) refreshKeyState();
   });
 }
 
 // ---------------------------------------------------------------------------
-// Gemini key + context helpers
+// AI key + context helpers
 // ---------------------------------------------------------------------------
 
-async function getGeminiKey() {
+/** The stored key for the currently-active AI provider (Gemini/OpenAI/Claude). */
+async function getActiveKey() {
   try {
-    const s = await chrome.storage.local.get(STORAGE.geminiKey);
-    return s[STORAGE.geminiKey] || "";
+    return await aiKey(await aiProvider());
   } catch {
     return "";
   }
@@ -230,7 +274,7 @@ async function getGeminiKey() {
 
 /** Refresh cached key presence; re-render the empty state if it's showing. */
 async function refreshKeyState() {
-  const present = !!(await getGeminiKey());
+  const present = !!(await getActiveKey());
   if (present === keyPresent) return;
   keyPresent = present;
   if (els && !messages.length) render();
@@ -245,11 +289,26 @@ function activeContext() {
 // Page context — inject the classic content script + summarize into a chip
 // ---------------------------------------------------------------------------
 
+/** Debounced refresh: collapses bursty nav/focus events and gives SPA content
+ *  a moment to render before we re-read it. */
+function scheduleContextRefresh() {
+  clearTimeout(ctxTimer);
+  ctxTimer = setTimeout(refreshPageContext, 250);
+}
+
 async function refreshPageContext() {
-  if (chipDismissed) return;
+  clearTimeout(ctxTimer);
+  ctxTimer = null;
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id || !/^https?:/i.test(tab.url || "")) {
+    const url = tab?.url || "";
+    // A real navigation (including SPA history changes) re-enables the chip +
+    // context that a previous dismissal turned off.
+    if (url !== lastContextUrl) {
+      lastContextUrl = url;
+      chipDismissed = false;
+    }
+    if (!tab?.id || !/^https?:/i.test(url)) {
       pageContext = null;
     } else {
       const results = await chrome.scripting.executeScript({
@@ -472,9 +531,24 @@ function runSlash(c) {
     c.run?.();
     return;
   }
+  if (c.kind === "search-chooser") {
+    clearInput();
+    startSearchChooser();
+    return;
+  }
+  if (c.kind === "groups") {
+    clearInput();
+    startGroupFlow();
+    return;
+  }
   if (c.kind === "capture") {
     clearInput();
     runAddLead(c);
+    return;
+  }
+  if (c.kind === "outreach") {
+    clearInput();
+    startOutreach();
     return;
   }
   if (c.kind === "prompt") {
@@ -495,6 +569,678 @@ function runSlash(c) {
   els.input.setSelectionRange(len, len);
 }
 
+// ---------------------------------------------------------------------------
+// /search — ask leads-vs-groups, then route to the matching view
+// ---------------------------------------------------------------------------
+
+function startSearchChooser() {
+  // /search pill (uiOnly — the routing choice drives the action, not the AI).
+  const pill = { role: "user", content: "/search", slash: true, label: "/search", uiOnly: true };
+  const chooser = {
+    role: "assistant",
+    uiOnly: true, // kept out of the AI thread; its buttons route directly
+    content: "What do you want to find?",
+    card: {
+      kind: "route-choices",
+      choices: [
+        { label: "Leads to capture", view: "harvest" },
+        // Groups run inline in the thread now — no tab switch. An action key (not a
+        // function) so the choice still works after the thread is restored from storage.
+        { label: "Groups to post in", action: "groups" },
+      ],
+    },
+  };
+  const wasEmpty = messages.length === 0;
+  messages.push(pill, chooser);
+  if (wasEmpty) render();
+  else { els.thread.appendChild(bubbleFor(pill)); els.thread.appendChild(bubbleFor(chooser)); }
+  scrollToBottom();
+  saveThread();
+}
+
+// ---------------------------------------------------------------------------
+// /groups — the whole discovery flow, inline in the thread.
+// interview (AI picks the questions) → search phrases → throttled run → results
+//
+// The interview exists so the filters are set BEFORE anything is scraped: a run
+// collects ~60 groups max, and a minimum-member threshold applied afterwards has
+// already let the wrong groups eat that budget.
+//
+// Interview bubbles are appended straight to the thread (the pattern
+// renderOutreachPicker already uses) rather than stored as messages — a
+// half-finished interview should not come back when the panel reopens. The /groups
+// pill and the results card ARE stored, so the outcome survives.
+// ---------------------------------------------------------------------------
+
+/** Live flow state, or null when no /groups run is in progress. */
+let groupFlow = null;
+/** Last result set, mirrored to STORAGE.groupsResults so the Groups view agrees. */
+let groupResults = [];
+
+// Asked whether or not the model thinks to. The threshold is the whole point of
+// filtering up front, and a location narrows the phrases more than anything else.
+const CORE_QUESTIONS = [
+  { id: "minMembers", ask: "How small is too small? Pick a minimum member count.", kind: "number", options: ["Any size", "500+", "1,000+", "5,000+", "10,000+"] },
+  { id: "location", ask: "Anywhere in particular — a city, school, or country?", kind: "text", options: ["Anywhere", "United States"] },
+];
+
+function startGroupFlow() {
+  groupFlow = {
+    awaiting: "goal",
+    brief: { goal: "", keywords: [], minMembers: 0, location: "", extra: {} },
+    questions: [], qi: 0, queries: [],
+    chipRow: null, cancel: false, running: false,
+  };
+  const pill = { role: "user", content: "/groups", slash: true, label: "/groups", uiOnly: true };
+  const wasEmpty = messages.length === 0;
+  messages.push(pill);
+  if (wasEmpty) render(); else els.thread.appendChild(bubbleFor(pill));
+  saveThread();
+  flowAsk("Who are you trying to reach? Describe the people whose groups you want to post in.");
+}
+
+/** True while the composer's next message belongs to the flow, not the AI. */
+function flowAwaitingText() {
+  return !!groupFlow && !!groupFlow.awaiting && !groupFlow.running;
+}
+
+// --- interview rendering ---------------------------------------------------
+
+function flowAsk(text, options) {
+  const el = document.createElement("div");
+  el.className = "msg ai";
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+  body.innerHTML = renderMarkdown(text); // safe: escaped + fixed tag set
+  el.appendChild(body);
+
+  if (options && options.length) {
+    const row = document.createElement("div");
+    row.className = "chat-choices";
+    options.forEach((opt) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "chat-choice";
+      b.textContent = opt;
+      b.addEventListener("click", () => {
+        if (!groupFlow || !groupFlow.awaiting) return;
+        flowEcho(opt);
+        answerFlow(opt);
+      });
+      row.appendChild(b);
+    });
+    el.appendChild(row);
+    if (groupFlow) groupFlow.chipRow = row;
+  }
+
+  els.thread.appendChild(el);
+  scrollToBottom();
+}
+
+function flowSay(text) {
+  flowAsk(text, null);
+}
+
+/** Echo the user's answer as their own bubble so the thread reads as a conversation. */
+function flowEcho(text) {
+  const el = document.createElement("div");
+  el.className = "msg me";
+  const body = document.createElement("div");
+  body.className = "msg-body";
+  body.textContent = text;
+  el.appendChild(body);
+  els.thread.appendChild(el);
+  scrollToBottom();
+}
+
+/** Typing indicator that the caller removes when its await resolves. */
+function flowThinking() {
+  const el = document.createElement("div");
+  el.className = "msg ai";
+  el.appendChild(typingIndicator());
+  els.thread.appendChild(el);
+  scrollToBottom();
+  return el;
+}
+
+// --- interview state machine -----------------------------------------------
+
+async function answerFlow(text) {
+  if (!groupFlow || !groupFlow.awaiting) return;
+  const step = groupFlow.awaiting;
+  groupFlow.awaiting = null;
+  if (groupFlow.chipRow) { groupFlow.chipRow.remove(); groupFlow.chipRow = null; }
+
+  if (step === "goal") {
+    groupFlow.brief.goal = text;
+    await runInterview();
+    return;
+  }
+  if (step === "question") {
+    recordAnswer(groupFlow.questions[groupFlow.qi], text);
+    groupFlow.qi += 1;
+    nextQuestion();
+  }
+}
+
+async function runInterview() {
+  const thinking = flowThinking();
+  let qs = [];
+  try {
+    qs = await planGroupSearch({ goal: groupFlow.brief.goal, keywords: groupFlow.brief.keywords });
+  } catch (e) {
+    thinking.remove();
+    if (e instanceof AIError && e.kind === "missing_key") {
+      flowSay("Add an AI provider key in **Settings**, then run **/groups** again.");
+      groupFlow = null;
+      return;
+    }
+    // The model is optional here — the two questions that matter are hard-coded.
+    console.warn("[chat] planGroupSearch failed:", e?.detail || e?.message || e);
+    qs = [];
+  }
+  if (thinking.isConnected) thinking.remove();
+  if (!groupFlow) return;
+
+  groupFlow.questions = ensureCoreQuestions(qs);
+  groupFlow.qi = 0;
+  nextQuestion();
+}
+
+/** Guarantee the threshold and location slots exist, with the threshold first. */
+function ensureCoreQuestions(qs) {
+  const out = (qs || []).slice(0, 4);
+  for (const core of CORE_QUESTIONS) {
+    if (!out.some((q) => q.id === core.id)) out.push({ ...core });
+  }
+  const min = out.filter((q) => q.id === "minMembers");
+  const rest = out.filter((q) => q.id !== "minMembers");
+  return [...min, ...rest].slice(0, 5);
+}
+
+function nextQuestion() {
+  if (!groupFlow) return;
+  const q = groupFlow.questions[groupFlow.qi];
+  if (!q) { buildGroupPlan(); return; }
+  groupFlow.awaiting = "question";
+  flowAsk(q.ask, q.options);
+}
+
+function recordAnswer(q, text) {
+  if (!q || !groupFlow) return;
+  if (q.id === "minMembers") { groupFlow.brief.minMembers = parseMinMembers(text); return; }
+  if (q.id === "location") {
+    groupFlow.brief.location = /^(any|anywhere|none|no\b|worldwide|global|skip)/i.test(text.trim()) ? "" : text.trim();
+    return;
+  }
+  groupFlow.brief.extra[q.id] = text.trim();
+}
+
+/** "1,000+" → 1000 · "5k" → 5000 · "any size" → 0 */
+function parseMinMembers(text) {
+  const s = String(text || "").trim().toLowerCase();
+  if (!s || /^(any|no|none|doesn'?t matter|skip|whatever)/.test(s)) return 0;
+  const m = s.replace(/,/g, "").match(/(\d+(?:\.\d+)?)\s*([km])?/);
+  if (!m) return 0;
+  let n = parseFloat(m[1]);
+  if (m[2] === "k") n *= 1e3;
+  if (m[2] === "m") n *= 1e6;
+  return Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
+}
+
+// --- search phrases --------------------------------------------------------
+
+async function buildGroupPlan() {
+  if (!groupFlow) return;
+  const thinking = flowThinking();
+  let queries = [];
+  try {
+    queries = await generateGroupQueries({
+      goal: groupFlow.brief.goal,
+      keywords: groupFlow.brief.keywords,
+      brief: groupFlow.brief,
+    });
+  } catch (e) {
+    thinking.remove();
+    const reason = e instanceof AIError ? (e.detail || "the AI request failed") : (e?.message || "unexpected error");
+    flowSay(`I couldn't write the searches — ${reason}. Check your AI key in **Settings**, then run **/groups** again.`);
+    groupFlow = null;
+    return;
+  }
+  if (thinking.isConnected) thinking.remove();
+  if (!groupFlow) return;
+
+  if (!queries.length) {
+    flowSay("That didn't give me anything to search for. Run **/groups** again with a bit more detail about the people you want to reach.");
+    groupFlow = null;
+    return;
+  }
+
+  groupFlow.queries = queries;
+  renderGroupPlanCard();
+}
+
+function renderGroupPlanCard() {
+  const el = document.createElement("div");
+  el.className = "msg ai";
+
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+  const filters = describeFilters(groupFlow.brief);
+  body.innerHTML = renderMarkdown(
+    `Here's what I'll search on Facebook — edit any of them, then run it.${filters ? `\n\n${filters}` : ""}`,
+  );
+  el.appendChild(body);
+
+  const list = document.createElement("div");
+  list.className = "chat-gplan";
+
+  const paint = () => {
+    list.innerHTML = "";
+    groupFlow.queries.forEach((q, i) => {
+      const row = document.createElement("div");
+      row.className = "chat-gplan-row";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "input chat-gplan-input";
+      input.value = q;
+      input.addEventListener("input", () => { groupFlow.queries[i] = input.value; });
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "chat-gplan-rm";
+      rm.setAttribute("aria-label", "Remove search phrase");
+      rm.textContent = "×";
+      rm.addEventListener("click", () => { groupFlow.queries.splice(i, 1); paint(); });
+      row.append(input, rm);
+      list.appendChild(row);
+    });
+  };
+  paint();
+  el.appendChild(list);
+
+  const actions = document.createElement("div");
+  actions.className = "chat-gplan-actions";
+  const go = document.createElement("button");
+  go.type = "button";
+  go.className = "btn btn-accent";
+  go.textContent = "Search groups";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "btn";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => { actions.remove(); groupFlow = null; flowSay("Cancelled."); });
+  go.addEventListener("click", () => {
+    actions.remove();
+    list.querySelectorAll("input").forEach((i) => { i.disabled = true; });
+    runFlowSearch();
+  });
+  actions.append(go, cancel);
+  el.appendChild(actions);
+
+  els.thread.appendChild(el);
+  scrollToBottom();
+}
+
+/** One-line summary of the filters the interview set, shown before the run. */
+function describeFilters(brief) {
+  const bits = [];
+  if (brief.minMembers) bits.push(`**${brief.minMembers.toLocaleString()}+ members**`);
+  if (brief.location) bits.push(`focused on **${brief.location}**`);
+  for (const v of Object.values(brief.extra || {})) if (v) bits.push(`**${v}**`);
+  return bits.length ? `Filtering for: ${bits.join(" · ")}.` : "";
+}
+
+// --- the run ---------------------------------------------------------------
+
+async function runFlowSearch() {
+  if (!groupFlow) return;
+  const queries = groupFlow.queries.map((q) => String(q || "").trim()).filter(Boolean);
+  const urls = buildGroupSearchUrls({ queries });
+  if (!urls.length) { flowSay("Keep at least one search phrase to run."); return; }
+
+  groupFlow.running = true;
+  groupFlow.cancel = false;
+  const prog = flowProgress(() => { if (groupFlow) groupFlow.cancel = true; });
+
+  const brief = groupFlow.brief;
+  let out = null;
+  try {
+    out = await runGroupSearch({
+      urls,
+      minMembers: brief.minMembers,
+      onProgress: ({ text, found }) => prog.set(text, found),
+      shouldCancel: () => !groupFlow || groupFlow.cancel,
+      afterCollect: async (groups) => {
+        prog.set(`Ranking ${groups.length} group${groups.length === 1 ? "" : "s"}…`, groups.length);
+        await rankFlowGroups(groups, brief);
+      },
+      contactOrder: (a, b) => (fitRank(a.fit) - fitRank(b.fit)) || ((b.members || 0) - (a.members || 0)),
+    });
+  } catch (e) {
+    prog.done(`Search failed — ${e?.message || "unexpected error"}.`, true);
+    if (groupFlow) groupFlow.running = false;
+    groupFlow = null;
+    return;
+  }
+
+  const { groups, skippedSmall, cancelled } = out;
+  groupResults = groups;
+  try { await chrome.storage.local.set({ [STORAGE.groupsResults]: groups }); } catch { /* quota */ }
+
+  prog.done(cancelled
+    ? `Stopped — ${groups.length} group${groups.length === 1 ? "" : "s"} found.`
+    : `Done — ${groups.length} group${groups.length === 1 ? "" : "s"} found.`);
+
+  if (!groups.length) {
+    flowSay(brief.minMembers
+      ? `Nothing came back above ${brief.minMembers.toLocaleString()} members. Try **/groups** again with a lower minimum, or broader wording.`
+      : "No groups came back. Check that you're logged into Facebook, then try **/groups** again with broader wording.");
+    groupFlow = null;
+    return;
+  }
+
+  const card = { role: "assistant", uiOnly: true, card: { kind: "group-results", minMembers: brief.minMembers, skippedSmall } };
+  messages.push(card);
+  els.thread.appendChild(bubbleFor(card));
+  scrollToBottom();
+  saveThread();
+
+  const good = groups.filter((g) => g.fit === "good").length;
+  if (good) toast(`${good} good-fit group${good === 1 ? "" : "s"}`, "ok");
+  groupFlow = null;
+}
+
+async function rankFlowGroups(groups, brief) {
+  try {
+    const verdicts = await scoreGroups({
+      goal: [brief.goal, brief.location ? `Location: ${brief.location}` : ""].filter(Boolean).join(" "),
+      keywords: brief.keywords,
+      groups,
+    });
+    verdicts.forEach((v, i) => {
+      if (!v || !groups[i]) return;
+      groups[i].fit = v.fit;
+      groups[i].why = v.why;
+    });
+  } catch (e) {
+    // Unscored groups are still shown — a ranking failure must not empty the list.
+    console.warn("[chat] scoreGroups failed:", e?.detail || e?.message || e);
+  }
+}
+
+/** Live progress line with a Stop button; resolves into a static done line. */
+function flowProgress(onStop) {
+  const el = document.createElement("div");
+  el.className = "msg ai chat-grun";
+  const dot = document.createElement("span");
+  dot.className = "chat-grun-dot";
+  const text = document.createElement("span");
+  text.className = "chat-grun-text";
+  text.textContent = "Starting…";
+  const count = document.createElement("span");
+  count.className = "chat-grun-count";
+  const stop = document.createElement("button");
+  stop.type = "button";
+  stop.className = "chat-grun-stop";
+  stop.textContent = "Stop";
+  stop.addEventListener("click", () => { stop.disabled = true; text.textContent = "Stopping…"; onStop?.(); });
+  el.append(dot, text, count, stop);
+  els.thread.appendChild(el);
+  scrollToBottom();
+
+  return {
+    set(t, found) {
+      text.textContent = t;
+      count.textContent = found > 0 ? `${found} found` : "";
+      scrollToBottom();
+    },
+    done(t, err) {
+      text.textContent = t;
+      dot.className = "chat-grun-dot " + (err ? "err" : "done");
+      stop.remove();
+    },
+  };
+}
+
+// --- results card ----------------------------------------------------------
+
+function groupResultsCard(meta) {
+  const wrap = document.createElement("div");
+  wrap.className = "chat-cardwrap";
+  const card = document.createElement("div");
+  card.className = "card chat-gres";
+
+  const shown = applyGroupFilters(groupResults, { fitOnly: true });
+  const list = shown.length ? shown : groupResults;
+
+  const head = document.createElement("div");
+  head.className = "chat-gres-head";
+  const title = document.createElement("div");
+  title.className = "chat-gres-title";
+  title.textContent = `${list.length} group${list.length === 1 ? "" : "s"} worth posting in`;
+  head.appendChild(title);
+  const sub = document.createElement("div");
+  sub.className = "chat-gres-sub";
+  const bits = [`${groupResults.length} found`];
+  if (meta?.minMembers) bits.push(`${meta.minMembers.toLocaleString()}+ members only`);
+  if (meta?.skippedSmall) bits.push(`${meta.skippedSmall} too small, skipped`);
+  const off = groupResults.length - list.length;
+  if (off > 0) bits.push(`${off} off-target, hidden`);
+  sub.textContent = bits.join(" · ");
+  head.appendChild(sub);
+  card.appendChild(head);
+
+  const rows = document.createElement("div");
+  rows.className = "chat-gres-rows";
+  const CAP = 15;
+  const paint = (all) => {
+    rows.innerHTML = "";
+    (all ? list : list.slice(0, CAP)).forEach((g) => rows.appendChild(groupRow(g)));
+    if (!all && list.length > CAP) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "chat-gres-more";
+      more.textContent = `Show ${list.length - CAP} more`;
+      more.addEventListener("click", () => paint(true));
+      rows.appendChild(more);
+    }
+  };
+  paint(false);
+  card.appendChild(rows);
+
+  const foot = document.createElement("div");
+  foot.className = "chat-gres-foot";
+  const csv = document.createElement("button");
+  csv.type = "button";
+  csv.className = "btn chat-gres-btn";
+  csv.textContent = "Export CSV";
+  csv.addEventListener("click", () => exportGroupsCsv(list));
+  foot.appendChild(csv);
+  if (off > 0) {
+    const showAll = document.createElement("button");
+    showAll.type = "button";
+    showAll.className = "chat-gres-link";
+    showAll.textContent = `Show all ${groupResults.length}`;
+    showAll.addEventListener("click", () => {
+      showAll.remove();
+      rows.innerHTML = "";
+      applyGroupFilters(groupResults, { fitOnly: false }).forEach((g) => rows.appendChild(groupRow(g)));
+    });
+    foot.appendChild(showAll);
+  }
+  card.appendChild(foot);
+
+  wrap.appendChild(card);
+  return wrap;
+}
+
+function groupRow(g) {
+  const row = document.createElement("div");
+  row.className = "chat-gres-row";
+
+  const main = document.createElement("div");
+  main.className = "chat-gres-main";
+  const name = document.createElement("div");
+  name.className = "chat-gres-name";
+  name.textContent = g.name;
+  main.appendChild(name);
+
+  const meta = document.createElement("div");
+  meta.className = "chat-gres-meta";
+  if (g.fit) {
+    const badge = document.createElement("span");
+    badge.className = "chat-gres-badge fit-" + g.fit;
+    badge.textContent = g.fit === "good" ? "Good fit" : g.fit === "maybe" ? "Maybe" : "Off-target";
+    meta.appendChild(badge);
+  }
+  const size = document.createElement("span");
+  size.textContent = g.membersLabel || (g.members != null ? `${g.members.toLocaleString()} members` : "— members");
+  meta.appendChild(size);
+  if (g.privacy) {
+    const p = document.createElement("span");
+    p.textContent = g.privacy === "public" ? "Public" : "Private";
+    meta.appendChild(p);
+  }
+  main.appendChild(meta);
+
+  if (g.why) {
+    const why = document.createElement("div");
+    why.className = "chat-gres-why";
+    why.textContent = g.why;
+    main.appendChild(why);
+  }
+
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "btn chat-gres-open";
+  open.textContent = "Open";
+  open.addEventListener("click", () => { try { chrome.tabs.create({ url: g.url }); } catch { /* ignore */ } });
+
+  row.append(main, open);
+  return row;
+}
+
+function exportGroupsCsv(list) {
+  if (!list.length) { toast("Nothing to export yet.", "info"); return; }
+  const headers = ["Group name", "Fit", "Why", "Members", "Privacy", "Activity", "Possible contact", "Page link"];
+  const rows = list.map((g) => [
+    g.name || "", g.fit || "", g.why || "",
+    g.members != null ? g.members : "", g.privacy || "", g.activityLabel || "",
+    g.contact || "", g.url || "",
+  ]);
+  const blob = new Blob(["﻿" + toCsv(headers, rows)], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  a.download = `facebook-groups-${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  toast(`Exported ${list.length} group${list.length === 1 ? "" : "s"}`, "ok");
+}
+
+// ---------------------------------------------------------------------------
+// /outreach — pick a saved lead first, then draft with that lead's context
+// ---------------------------------------------------------------------------
+
+async function startOutreach() {
+  // Show the /outreach pill (uiOnly — the lead the user picks drives the draft, not this).
+  const pill = { role: "user", content: "/outreach", slash: true, label: "/outreach", uiOnly: true };
+  const wasEmpty = messages.length === 0;
+  messages.push(pill);
+  if (wasEmpty) render(); else els.thread.appendChild(bubbleFor(pill));
+  scrollToBottom();
+  saveThread();
+
+  let leads = [];
+  try { leads = await leadstore.all(); } catch { /* storage read failed — treat as none */ }
+
+  const options = [];
+  // Offer the person on the current page first, if any.
+  if (pageContext?.author) {
+    options.push({ name: pageContext.author, title: pageContext.headline || "", company: "", url: pageContext.url || "", onPage: true });
+  }
+  for (const l of leads) {
+    const name = (l.name || `${l.firstName || ""} ${l.lastName || ""}`).trim();
+    if (!name) continue;
+    if (options.some((o) => o.name.toLowerCase() === name.toLowerCase())) continue; // dedup vs the page person
+    options.push({ name, title: l.title || "", company: l.company || "", url: l.url || "" });
+    if (options.length >= 8) break;
+  }
+
+  if (!options.length) { appendOutreachEmpty(); return; }
+  renderOutreachPicker(options);
+}
+
+// Assistant-style prompt with tappable lead choices. Picking one drafts for that lead.
+function renderOutreachPicker(options) {
+  const aiEl = document.createElement("div");
+  aiEl.className = "msg ai";
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+  body.innerHTML = renderMarkdown("Who would you like me to draft outreach for?");
+  aiEl.appendChild(body);
+
+  const pick = document.createElement("div");
+  pick.className = "chat-leadpick";
+  options.forEach((o) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chat-leadpick-item";
+    const nm = document.createElement("span");
+    nm.className = "chat-leadpick-name";
+    nm.textContent = o.onPage ? `${o.name} · on this page` : o.name;
+    b.appendChild(nm);
+    const sub = [o.title, o.company].filter(Boolean).join(" · ");
+    if (sub) {
+      const t = document.createElement("span");
+      t.className = "chat-leadpick-sub";
+      t.textContent = sub;
+      b.appendChild(t);
+    }
+    b.addEventListener("click", () => {
+      if (streaming) return;
+      pick.remove(); // collapse the picker once a lead is chosen
+      draftForLead(o);
+    });
+    pick.appendChild(b);
+  });
+  aiEl.appendChild(pick);
+  els.thread.appendChild(aiEl);
+  scrollToBottom();
+}
+
+function appendOutreachEmpty() {
+  const aiEl = document.createElement("div");
+  aiEl.className = "msg ai";
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+  body.innerHTML = renderMarkdown("You don't have any saved leads yet. Capture someone with **/add-lead**, or open their profile and run **/outreach** there.");
+  aiEl.appendChild(body);
+  els.thread.appendChild(aiEl);
+  scrollToBottom();
+}
+
+// Draft outreach for the chosen lead, folding what we know about them into the prompt.
+function draftForLead(o) {
+  if (streaming) return;
+  const facts = [
+    o.title ? `Title/headline: ${o.title}` : "",
+    o.company ? `Company: ${o.company}` : "",
+    o.url ? `Profile: ${o.url}` : "",
+  ].filter(Boolean).join("\n");
+  const prompt =
+    `Draft a short, warm outreach message to ${o.name}, in my voice — under 60 words, no fluff, with a clear reason to connect.`
+    + (facts ? `\n\nWhat I know about them:\n${facts}` : "");
+  runTurn(
+    { role: "user", content: prompt, slash: true, label: `/outreach · ${o.name}` },
+    { draft: true, draftTo: o.name },
+  );
+}
+
 function closePalette() {
   if (!els) return;
   els.palette.classList.remove("open");
@@ -510,12 +1256,39 @@ function closePalette() {
 
 function render() {
   els.thread.innerHTML = "";
+  syncClearBtn();
   if (!messages.length) {
     els.thread.appendChild(keyPresent ? emptyState() : keyEmptyState());
     return;
   }
   for (const m of messages) els.thread.appendChild(bubbleFor(m));
   scrollToBottom();
+}
+
+/** The Clear button only makes sense when there's a conversation to clear. */
+function syncClearBtn() {
+  if (els?.clear) els.clear.hidden = messages.length === 0;
+}
+
+/** Wipe the conversation: reset in-memory state, drop persisted history, and
+ *  re-render the empty state. Local-only and user-initiated. */
+async function clearChat() {
+  if (streaming || !messages.length) return;
+  const ok = await confirmAction({
+    title: "Clear this chat?",
+    body: `${messages.length} message${messages.length === 1 ? "" : "s"} will be deleted. This can't be undone.`,
+    confirmLabel: "Clear chat",
+  });
+  if (!ok) return;
+  messages = [];
+  try {
+    chrome.storage.local.remove(STORAGE.chatThread);
+  } catch {
+    /* ignore storage errors */
+  }
+  render();
+  els?.input?.focus();
+  toast("Chat cleared", "ok");
 }
 
 function greeting() {
@@ -591,13 +1364,13 @@ function keyEmptyState() {
 
   const title = document.createElement("div");
   title.className = "chat-greet";
-  title.textContent = "Add your Gemini key";
+  title.textContent = "Add an AI key";
   wrap.appendChild(title);
 
   const sub = document.createElement("div");
   sub.className = "chat-empty-sub";
   sub.textContent =
-    "Apex chats with your own Google Gemini key — nothing is stored on our servers. Add it in Settings to get started.";
+    "Apex chats with your own AI key — Gemini, OpenAI, or Claude. Nothing is stored on our servers. Add it in Settings to get started.";
   wrap.appendChild(sub);
 
   const btn = document.createElement("button");
@@ -615,14 +1388,105 @@ function bubbleFor(m) {
   if (m.role === "assistant" && m.card?.kind === "lead" && !m.content) {
     return leadCardWrap(m.card.lead);
   }
+  if (m.role === "assistant" && m.card?.kind === "route-choices") {
+    return routeChoicesBubble(m.content, m.card.choices);
+  }
+  if (m.role === "assistant" && m.card?.kind === "group-results") {
+    // The groups themselves live in STORAGE.groupsResults, not in the thread — 60 of
+    // them in every saved message would blow the chat storage budget.
+    return groupResults.length
+      ? groupResultsCard(m.card)
+      : plainBubble("Those group results were cleared. Run **/groups** to search again.");
+  }
 
   const el = document.createElement("div");
   el.className = "msg " + (m.role === "user" ? "me" : "ai");
   const body = document.createElement("div");
-  body.className = "msg-body";
-  body.textContent = m.content || "";
+  let options = [];
+  if (m.role === "assistant") {
+    body.className = "msg-body md";
+    const parsed = parseChoices(m.content || "");
+    options = parsed.options;
+    body.innerHTML = renderMarkdown(parsed.text); // safe: escaped + fixed tag set
+  } else {
+    body.className = "msg-body";
+    body.textContent = m.content || "";
+  }
   el.appendChild(body);
+  if (options.length) el.appendChild(choicesRow(options));
   if (m.card?.kind === "draft") el.appendChild(draftActions(m.card.body, m.card.to));
+  return el;
+}
+
+/** Split a trailing "::choices:: A | B | C" line off an assistant message.
+ *  @returns {{text:string, options:string[]}} */
+function parseChoices(content) {
+  const m = (content || "").match(/^[ \t]*::choices::[ \t]*(.+)$/im);
+  if (!m) return { text: content || "", options: [] };
+  const options = m[1].split("|").map((s) => s.trim()).filter(Boolean).slice(0, 6);
+  const text = (content || "").replace(m[0], "").replace(/\n{3,}/g, "\n\n").trim();
+  return { text, options };
+}
+
+/** Tappable answer chips under an assistant question. Clicking one sends it as
+ *  the user's reply; the input bar still handles custom answers. */
+function choicesRow(options) {
+  const row = document.createElement("div");
+  row.className = "chat-choices";
+  options.forEach((opt) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chat-choice";
+    b.textContent = opt;
+    b.addEventListener("click", () => {
+      if (streaming) return;
+      row.remove(); // answered — collapse the chips
+      runTurn({ role: "user", content: opt });
+    });
+    row.appendChild(b);
+  });
+  return row;
+}
+
+/** Assistant bubble whose choices ROUTE to a view (used by /search's leads-vs-groups
+ *  prompt) rather than sending a reply to the AI. */
+function routeChoicesBubble(text, choices) {
+  const el = document.createElement("div");
+  el.className = "msg ai";
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+  body.innerHTML = renderMarkdown(text || ""); // safe: escaped + fixed tag set
+  el.appendChild(body);
+  el.appendChild(routeChoicesRow(choices));
+  return el;
+}
+
+/** Tappable chips that jump to a view on click (reuses the .chat-choices styling). */
+function routeChoicesRow(choices) {
+  const row = document.createElement("div");
+  row.className = "chat-choices";
+  (choices || []).forEach((ch) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chat-choice";
+    b.textContent = ch.label;
+    b.addEventListener("click", () => {
+      if (ch.action === "groups") { row.remove(); startGroupFlow(); return; }
+      if (ch.view) showView(ch.view);
+    });
+    row.appendChild(b);
+  });
+  return row;
+}
+
+/** Assistant bubble with Markdown text and nothing else. */
+function plainBubble(text) {
+  const el = document.createElement("div");
+  el.className = "msg ai";
+  const body = document.createElement("div");
+  body.className = "msg-body md";
+  body.innerHTML = renderMarkdown(text || ""); // safe: escaped + fixed tag set
+  el.appendChild(body);
   return el;
 }
 
@@ -791,6 +1655,9 @@ function send() {
   if (!text) return;
   closePalette();
   clearInput();
+  // A /groups interview owns the composer until it has its answer, so a typed reply
+  // ("Austin", "2000") lands in the brief instead of being sent to the AI as chat.
+  if (flowAwaitingText()) { flowEcho(text); answerFlow(text); return; }
   runTurn({ role: "user", content: text });
 }
 
@@ -802,7 +1669,7 @@ function send() {
 async function runTurn(userMessage, opts = {}) {
   if (streaming) return;
 
-  const key = await getGeminiKey();
+  const key = await getActiveKey();
 
   // Append the user turn so their input is never lost.
   const wasEmpty = messages.length === 0;
@@ -824,7 +1691,7 @@ async function runTurn(userMessage, opts = {}) {
   const aiEl = document.createElement("div");
   aiEl.className = "msg ai";
   const aiBody = document.createElement("div");
-  aiBody.className = "msg-body";
+  aiBody.className = "msg-body md";
   const typing = typingIndicator();
   aiEl.appendChild(typing);
   els.thread.appendChild(aiEl);
@@ -835,22 +1702,30 @@ async function runTurn(userMessage, opts = {}) {
   let started = false;
 
   try {
+    // Re-read the page right before answering so we ground on exactly what
+    // you're viewing now — including comments that lazy-loaded since the last read.
+    await refreshPageContext();
     const context = activeContext();
-    const model = await geminiModel();
-    // Exclude slash-command pills and card-only turns (empty content): Gemini 400s
-    // on empty-text parts, which would otherwise brick the thread after /add-lead.
+    // Exclude UI-only turns (the /add-lead pill + its card slot) and any empty
+    // turn — providers 400 on empty contents. IMPORTANT: prompt slash-commands
+    // like /outreach and /summarize are NOT ui-only — their pill carries the real
+    // expanded instruction, so they must stay in the thread or the model gets no
+    // contents ("GenerateContentRequest.contents: contents is not specified").
     const thread = messages
-      .filter((m) => !m.slash && m.content && m.content.trim())
+      .filter((m) => !m.uiOnly && m.content && m.content.trim())
       .map((m) => ({ role: m.role, content: m.content }));
 
-    for await (const delta of streamChat({ messages: thread, context, model, key })) {
+    // Active provider + model + key are resolved inside the ai.js dispatcher.
+    for await (const delta of streamChat({ messages: thread, context })) {
       if (!started) {
         started = true;
         typing.remove();
         aiEl.appendChild(aiBody);
       }
       acc += delta;
-      aiBody.textContent = acc;
+      // Render the growing reply as Markdown, minus any (possibly partial)
+      // "::choices::" line — those become buttons once the turn completes.
+      aiBody.innerHTML = renderMarkdown(parseChoices(acc).text);
       scrollToBottom();
     }
 
@@ -865,11 +1740,14 @@ async function runTurn(userMessage, opts = {}) {
       assistantMsg.card = { kind: "draft", to: opts.draftTo || "", body: acc };
       aiEl.appendChild(draftActions(acc, opts.draftTo || ""));
     }
+    // Turn a trailing "::choices::" line into tappable answer chips.
+    const parsedChoices = parseChoices(acc);
+    if (parsedChoices.options.length) aiEl.appendChild(choicesRow(parsedChoices.options));
     messages.push(assistantMsg);
     saveThread();
   } catch (e) {
     typing.remove();
-    if (e instanceof GeminiError && e.kind === "missing_key") {
+    if (e instanceof AIError && e.kind === "missing_key") {
       // Key vanished mid-flight — swap the live bubble for the key affordance.
       aiEl.remove();
       keyPresent = false;
@@ -877,13 +1755,14 @@ async function runTurn(userMessage, opts = {}) {
     } else {
       aiEl.appendChild(aiBody);
       const detail =
-        e instanceof GeminiError && e.detail
+        e instanceof AIError && e.detail
           ? e.detail
           : "Something went wrong. Please try again.";
+      aiBody.className = "msg-body"; // plain text for the error line, not Markdown
       aiBody.textContent = detail;
       aiEl.classList.add("msg-error");
       toast(
-        e instanceof GeminiError ? `Gemini: ${detail}` : "Chat request failed",
+        e instanceof AIError ? `AI: ${detail}` : "Chat request failed",
         "danger",
       );
     }
@@ -900,7 +1779,7 @@ function appendKeyPrompt() {
   el.className = "msg ai chat-needkey";
   const body = document.createElement("div");
   body.className = "msg-body";
-  body.textContent = "Add your Gemini API key in Settings to start chatting.";
+  body.textContent = "Add an AI provider key in Settings to start chatting.";
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "btn btn-accent chat-cardbtn chat-needkey-btn";
@@ -919,8 +1798,9 @@ function appendKeyPrompt() {
 async function runAddLead(c) {
   if (streaming) return;
 
-  // Show the slash pill turn immediately.
-  const userMsg = { role: "user", content: c.cmd, slash: true, label: c.cmd };
+  // Show the slash pill turn immediately. uiOnly → keep it out of the AI thread
+  // (it's a capture action, not a message the model should answer).
+  const userMsg = { role: "user", content: c.cmd, slash: true, label: c.cmd, uiOnly: true };
   const wasEmpty = messages.length === 0;
   messages.push(userMsg);
   if (wasEmpty) render();
@@ -968,9 +1848,12 @@ function saveThread() {
 
 async function restoreThread() {
   try {
-    const stored = await chrome.storage.local.get(STORAGE.chatThread);
+    const stored = await chrome.storage.local.get([STORAGE.chatThread, STORAGE.groupsResults]);
     const arr = stored[STORAGE.chatThread];
     if (Array.isArray(arr)) messages = arr;
+    // Rehydrate the group list a persisted results card renders from.
+    const g = stored[STORAGE.groupsResults];
+    if (Array.isArray(g)) groupResults = g;
   } catch {
     /* ignore */
   }
@@ -997,6 +1880,132 @@ function injectStyles() {
     .chat-thread .msg { max-width:88%; }
     .msg-body { white-space:pre-wrap; }
     .msg.msg-error { color:var(--color-red); background:var(--tint-red); }
+
+    /* Rendered Markdown in AI bubbles */
+    .msg-body.md { white-space:normal; }
+    .msg-body.md > :first-child { margin-top:0; }
+    .msg-body.md > :last-child { margin-bottom:0; }
+    .msg-body.md p { margin:0 0 8px; }
+    .msg-body.md h1, .msg-body.md h2, .msg-body.md h3,
+    .msg-body.md h4, .msg-body.md h5, .msg-body.md h6 {
+      margin:12px 0 6px; font-weight:700; line-height:1.3; color:var(--color-ink);
+    }
+    .msg-body.md h1 { font-size:16px; }
+    .msg-body.md h2 { font-size:14.5px; }
+    .msg-body.md h3, .msg-body.md h4, .msg-body.md h5, .msg-body.md h6 { font-size:13px; }
+    .msg-body.md ul, .msg-body.md ol { margin:0 0 8px; padding-left:20px; }
+    .msg-body.md li { margin:2px 0; }
+    .msg-body.md li::marker { color:var(--color-ink-faint); }
+    .msg-body.md a { color:var(--color-indigo); text-decoration:underline; }
+    .msg-body.md strong { font-weight:700; color:var(--color-ink); }
+    .msg-body.md code {
+      font-family:var(--font-mono); font-size:12px;
+      background:var(--color-surface-2); padding:1px 5px; border-radius:5px;
+    }
+    .msg-body.md pre {
+      margin:0 0 8px; padding:9px 11px; overflow-x:auto;
+      background:var(--color-surface-2); border:1px solid var(--color-border);
+      border-radius:var(--radius-input);
+    }
+    .msg-body.md pre code { background:none; padding:0; font-size:11.5px; line-height:1.5; }
+    .msg-body.md blockquote {
+      margin:0 0 8px; padding:2px 0 2px 10px;
+      border-left:2px solid var(--color-border-bright); color:var(--color-ink-dim);
+    }
+    .msg-body.md hr { border:0; border-top:1px solid var(--color-border); margin:10px 0; }
+
+    /* --- /groups flow: editable search plan --- */
+    .chat-gplan { display:flex; flex-direction:column; gap:6px; margin-top:10px; }
+    .chat-gplan-row { display:flex; align-items:center; gap:6px; }
+    .chat-gplan-input { flex:1; min-width:0; padding:6px 10px; font-size:12.5px; }
+    .chat-gplan-rm {
+      flex-shrink:0; width:26px; height:26px; padding:0; border:1px solid transparent;
+      border-radius:var(--radius-input); background:transparent; color:var(--color-ink-faint);
+      font-size:16px; line-height:1; cursor:pointer;
+      transition:color var(--motion-fast), background var(--motion-fast);
+    }
+    .chat-gplan-rm:hover { color:var(--color-danger); background:var(--color-surface-3); }
+    .chat-gplan-actions { display:flex; gap:7px; margin-top:10px; }
+    .chat-gplan-actions .btn { flex:1; padding:9px; font-size:12.5px; display:inline-flex; align-items:center; justify-content:center; }
+
+    /* --- /groups flow: live run line --- */
+    .chat-grun { display:flex; align-items:center; gap:7px; }
+    .chat-grun-dot {
+      width:7px; height:7px; border-radius:50%; flex-shrink:0;
+      background:var(--color-live, var(--color-green)); animation:chat-gpulse 1.4s ease-in-out infinite;
+    }
+    .chat-grun-dot.done { animation:none; }
+    .chat-grun-dot.err { background:var(--color-danger); animation:none; }
+    @keyframes chat-gpulse { 0%,100% { opacity:1; } 50% { opacity:.3; } }
+    .chat-grun-text { flex:1; min-width:0; font-size:12.5px; color:var(--color-ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .chat-grun-count { font-size:11px; font-weight:600; color:var(--color-live, var(--color-green)); flex-shrink:0; }
+    .chat-grun-stop {
+      flex-shrink:0; padding:4px 10px; border-radius:var(--radius-input);
+      border:1px solid rgba(214,69,63,.35); background:transparent;
+      color:var(--color-danger); font-size:11.5px; font-weight:600; cursor:pointer;
+    }
+    .chat-grun-stop:disabled { opacity:.5; cursor:default; }
+
+    /* --- /groups flow: results card --- */
+    .chat-gres { padding:12px; display:flex; flex-direction:column; gap:10px; }
+    .chat-gres-head { display:flex; flex-direction:column; gap:2px; }
+    .chat-gres-title { font-size:13px; font-weight:700; color:var(--color-ink); }
+    .chat-gres-sub { font-size:11px; color:var(--color-ink-faint); }
+    .chat-gres-rows { display:flex; flex-direction:column; gap:6px; max-height:420px; overflow-y:auto; }
+    .chat-gres-row {
+      display:flex; align-items:center; gap:8px; padding:8px 10px;
+      border:1px solid var(--color-border); border-radius:var(--radius-input);
+      background:var(--color-surface-2);
+    }
+    .chat-gres-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
+    .chat-gres-name { font-size:12.5px; font-weight:600; color:var(--color-ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .chat-gres-meta { display:flex; align-items:center; gap:7px; flex-wrap:wrap; font-size:10.5px; color:var(--color-ink-faint); }
+    .chat-gres-badge { font-size:9.5px; font-weight:700; letter-spacing:.03em; text-transform:uppercase; padding:2px 6px; border-radius:var(--radius-pill); }
+    .chat-gres-badge.fit-good { color:var(--color-green, #34b357); background:var(--tint-green, rgba(52,179,87,.14)); }
+    .chat-gres-badge.fit-maybe { color:var(--color-ink-dim); background:var(--color-surface-3); }
+    .chat-gres-badge.fit-off { color:var(--color-ink-faint); background:var(--color-surface); }
+    .chat-gres-why { font-size:10.5px; color:var(--color-ink-dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .chat-gres-open { flex-shrink:0; padding:5px 11px; font-size:11.5px; font-weight:600; }
+    .chat-gres-more {
+      padding:7px; border:1px dashed var(--color-border); border-radius:var(--radius-input);
+      background:transparent; color:var(--color-ink-dim); font-size:11.5px; font-weight:600; cursor:pointer;
+    }
+    .chat-gres-more:hover { color:var(--color-ink); border-color:var(--color-ink-faint); }
+    .chat-gres-foot { display:flex; align-items:center; gap:10px; }
+    .chat-gres-btn { padding:6px 11px; font-size:11.5px; font-weight:600; }
+    .chat-gres-link {
+      padding:0; border:0; background:none; color:var(--color-indigo);
+      font-size:11.5px; font-weight:600; cursor:pointer; text-decoration:underline;
+    }
+
+    /* Tappable answer chips under an assistant question */
+    .chat-choices { display:flex; flex-wrap:wrap; gap:7px; margin-top:10px; }
+    .chat-choice {
+      padding:7px 12px; border-radius:999px;
+      border:1px solid var(--color-border-bright);
+      background:var(--color-surface); color:var(--color-ink);
+      font-size:12.5px; font-weight:600; cursor:pointer;
+      transition:border-color var(--motion-fast), background var(--motion-fast), color var(--motion-fast);
+    }
+    .chat-choice:hover { border-color:var(--color-indigo); color:var(--color-indigo); background:var(--tint-indigo); }
+    .chat-choice:active { transform:translateY(1px); }
+
+    /* /outreach lead picker — tappable lead rows (name + title/company) */
+    .chat-leadpick { display:flex; flex-direction:column; gap:6px; margin-top:10px; }
+    .chat-leadpick-item {
+      display:flex; flex-direction:column; gap:2px; text-align:left; width:100%;
+      padding:9px 12px; border-radius:12px;
+      border:1px solid var(--color-border-bright);
+      background:var(--color-surface); cursor:pointer;
+      transition:border-color var(--motion-fast), background var(--motion-fast);
+    }
+    .chat-leadpick-item:hover { border-color:var(--color-indigo); background:var(--tint-indigo); }
+    .chat-leadpick-item:active { transform:translateY(1px); }
+    .chat-leadpick-name { font-size:13px; font-weight:650; color:var(--color-ink); }
+    .chat-leadpick-sub {
+      font-size:11.5px; color:var(--color-ink-dim);
+      overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%;
+    }
 
     /* Slash-command "me" bubble — dark mono pill */
     .msg.chat-slash {
@@ -1132,12 +2141,25 @@ function injectStyles() {
     /* Keyboard shortcut hint */
     .chat-kb-hint {
       margin-top:5px;
+      display:flex;
+      align-items:center;
+      gap:10px;
       font-size:11px;
       color:var(--color-ink-faint);
-      text-align:right;
       font-family:var(--font-body);
       user-select:none;
     }
+    .chat-kb-tip { margin-left:auto; }
+    .chat-clear {
+      display:inline-flex; align-items:center; gap:4px;
+      padding:2px 7px; border:0; border-radius:6px;
+      background:transparent; color:var(--color-ink-faint);
+      font-size:11px; font-family:var(--font-body); cursor:pointer;
+      transition:color var(--motion-fast), background var(--motion-fast);
+    }
+    .chat-clear:hover { color:var(--color-red); background:var(--tint-red); }
+    .chat-clear svg { width:13px; height:13px; }
+    .chat-clear[hidden] { display:none; }
 
     /* Slash-command palette */
     .chat-palette {

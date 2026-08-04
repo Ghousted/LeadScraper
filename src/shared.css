@@ -160,7 +160,6 @@
 @keyframes apexType{0%,60%,100%{transform:translateY(0);opacity:.4}30%{transform:translateY(-3px);opacity:1}}
 @keyframes apexShimmer{0%{background-position:-200px 0}100%{background-position:calc(200px + 100%) 0}}
 @keyframes apexSlideDown{from{transform:translateY(-100%);opacity:0}to{transform:translateY(0);opacity:1}}
-@keyframes apexToastIn{from{transform:translateY(10px);opacity:0}to{transform:translateY(0);opacity:1}}
 @keyframes apexConfetti{0%{transform:translateY(0) rotate(0);opacity:1}100%{transform:translateY(360px) rotate(560deg);opacity:0}}
 @keyframes apexScan{0%{transform:translateX(-100%)}100%{transform:translateX(320%)}}
 @keyframes apexSpin{to{transform:rotate(360deg)}}
@@ -472,37 +471,111 @@ textarea.input { height: auto; min-height: 72px; padding-top: 10px; padding-bott
 
 /* ---------------------------------------------------------------------------
    Toasts — transient notices in the #toasts layer.
-   Container fade uses a plain transition (panel.js removes ".show" then
-   waits ~220ms before detaching the node — a transition, not a one-shot
-   keyframe, is what lets that reverse cleanly); apexToastIn additionally
-   plays on entrance per design-spec.
+   A compact pill sized by its own text. The fade is a plain transition, not a
+   one-shot keyframe: panel.js removes ".show" and waits ~200ms before detaching
+   the node, and only a transition reverses cleanly for that.
    --------------------------------------------------------------------------- */
 .toast {
   pointer-events: auto;
-  min-width: 180px;
-  max-width: 320px;
-  padding: 10px 14px;
-  border-radius: 12px;
-  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  /* Sized by its text, not a fixed 180px floor — "Chat cleared" in a 320px box was
+     most of the panel's width for two words. */
+  max-width: min(300px, calc(100vw - 32px));
+  padding: 8px 13px 8px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
   font-weight: 600;
+  line-height: 1.35;
   color: var(--color-ink);
   background: var(--color-surface);
   border: 1px solid var(--color-border-bright);
-  border-left: 3px solid var(--color-green);
   box-shadow: var(--shadow-pop);
   opacity: 0;
-  transform: translateY(10px);
-  transition: opacity .22s ease-out, transform .22s ease-out;
+  transform: translateY(-8px) scale(.97);
+  transition: opacity .18s ease-out, transform .18s cubic-bezier(.2, .7, .2, 1);
 }
-.toast.show {
-  opacity: 1;
-  transform: translateY(0);
-  animation: apexToastIn .3s ease-out;
+.toast.show { opacity: 1; transform: translateY(0) scale(1); }
+.toast:hover { border-color: var(--color-ink-faint); }
+
+.toast-text { min-width: 0; }
+.toast-icon {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: #fff;
+  background: var(--color-ink-faint);
 }
-.toast.ok { border-left-color: var(--color-green); }
-.toast.warn { border-left-color: var(--color-amber); }
-.toast.danger { border-left-color: var(--color-red); }
-.toast.info { border-left-color: var(--color-indigo); }
+.toast-icon svg { width: 11px; height: 11px; }
+
+.toast.ok .toast-icon { background: var(--color-green); }
+.toast.warn .toast-icon { background: var(--color-amber); }
+.toast.danger .toast-icon { background: var(--color-red, var(--color-danger)); }
+.toast.info .toast-icon { background: var(--color-indigo); }
+
+/* ---------------------------------------------------------------------------
+   Confirm dialog — the themed replacement for window.confirm(), which renders
+   OS chrome with the extension origin in its title and ignores the panel theme.
+   --------------------------------------------------------------------------- */
+.apx-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(10, 9, 16, .55);
+  backdrop-filter: blur(2px);
+  opacity: 0;
+  transition: opacity .16s ease-out;
+}
+.apx-scrim.show { opacity: 1; }
+
+.apx-dialog {
+  width: 100%;
+  max-width: 320px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-bright);
+  box-shadow: var(--shadow-pop);
+  transform: translateY(6px) scale(.97);
+  transition: transform .18s cubic-bezier(.2, .7, .2, 1);
+}
+.apx-scrim.show .apx-dialog { transform: translateY(0) scale(1); }
+
+.apx-dialog-title { margin: 0; font-size: 14.5px; font-weight: 650; color: var(--color-ink); }
+.apx-dialog-body { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--color-ink-dim); }
+.apx-dialog-actions { display: flex; gap: 8px; margin-top: 6px; }
+.apx-dialog-actions .btn {
+  flex: 1;
+  padding: 9px;
+  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-danger {
+  color: #fff;
+  background: var(--color-red, var(--color-danger));
+  border-color: transparent;
+}
+.btn-danger:hover { filter: brightness(1.06); }
+
+@media (prefers-reduced-motion: reduce) {
+  .toast, .apx-scrim, .apx-dialog { transition-duration: .01ms; }
+}
 
 /* ---------------------------------------------------------------------------
    Reconnect banner — slides in from the top when the panel loses the backend.

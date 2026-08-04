@@ -27,10 +27,9 @@
     background: var(--color-surface);
   }
   header img { width: 26px; height: 26px; object-fit: contain; flex-shrink: 0; }
-  header h1 { flex: 1; min-width: 0; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  /* Current-view suffix in the header, e.g. "Apex Sales · Harvest" (per design). */
-  .view-name { color: var(--color-ink-faint); font-weight: 400; }
-  .view-name:not(:empty)::before { content: "·"; margin: 0 5px; }
+  /* Header title = the current view name (the app name is already shown in
+     Chrome's side-panel title bar, so we don't repeat it here). */
+  header h1 { flex: 1; min-width: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #conn { flex-shrink: 0; }
 
   #body {
@@ -48,7 +47,7 @@
   #toasts {
     position: fixed;
     left: 50%;
-    bottom: 16px;
+    top: 56px; /* just below the 48px header */
     transform: translateX(-50%);
     display: flex;
     flex-direction: column;
@@ -63,7 +62,7 @@
   <div id="shell">
     <header>
       <img src="logo.png" alt="Apex Sales" />
-      <h1>Apex Sales<span id="viewName" class="view-name"></span></h1>
+      <h1 id="viewName">Chat</h1>
       <div id="conn" class="conn" title="Connection status">Checking…</div>
     </header>
 
@@ -81,6 +80,10 @@
         <button class="rail-item" data-view="harvest" type="button" role="tab" title="Harvest">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/></svg>
           <span>Harvest</span>
+        </button>
+        <button class="rail-item" data-view="groups" type="button" role="tab" title="Find Groups">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 20a6 6 0 0 1 12 0"/><circle cx="17.5" cy="14.5" r="3"/><line x1="19.6" y1="16.6" x2="22" y2="19"/></svg>
+          <span>Groups</span>
         </button>
         <button class="rail-item" data-view="leads" type="button" role="tab" title="Leads">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>

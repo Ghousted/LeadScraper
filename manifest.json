@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Apex Sales",
   "version": "0.3.0",
-  "description": "Capture leads from the page you're on straight into HubSpot and Salesforce, with a Gemini AI co-pilot.",
+  "description": "Capture leads from the page you're on straight into HubSpot and Salesforce, with a built-in AI co-pilot (Gemini, OpenAI, or Claude).",
   "permissions": ["storage", "scripting", "activeTab", "tabs", "sidePanel", "identity"],
   "host_permissions": [
     "https://api.hubapi.com/*",
@@ -12,7 +12,9 @@
     "https://*.salesforce.com/*",
     "https://*.force.com/*",
     "https://generativelanguage.googleapis.com/*",
-    "https://apex-proxy.example.workers.dev/*",
+    "https://api.openai.com/*",
+    "https://api.anthropic.com/*",
+    "https://apex-proxy.apexhuman.workers.dev/*",
     "https://www.linkedin.com/*",
     "https://www.facebook.com/*"
   ],

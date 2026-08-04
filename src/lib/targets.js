@@ -34,3 +34,17 @@ export function buildTargetUrls({ platform, keywords, targetUrls }) {
   }
   return out.slice(0, MAX_TARGETS);
 }
+
+// Turn approved group-search phrases into Facebook group-search URLs. Used by the
+// Find Groups view (discovery, not harvest) — deterministic, deduped, capped.
+export function buildGroupSearchUrls({ queries }) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of queries || []) {
+    const q = String(raw || "").trim();
+    if (!q) continue;
+    const url = `https://www.facebook.com/search/groups/?q=${encodeURIComponent(q)}`;
+    if (!seen.has(url)) { seen.add(url); out.push(url); }
+  }
+  return out.slice(0, MAX_TARGETS);
+}
